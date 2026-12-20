@@ -1,0 +1,23 @@
+{
+  "name": "win-chrome",
+  "description": "Chrome on a Windows 10 or 11 desktop",
+  "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{chromeMajor}.0.0.0 Safari/537.36",
+  "platform": "Win32",
+  "uaPlatform": "Windows",
+  "platformVersions": ["10.0.0", "15.0.0", "19.0.0"],
+  "architecture": "x86",
+  "screens": [
+    { "w": 1920, "h": 1080, "dpr": 1.0 },
+    { "w": 1536, "h": 864, "dpr": 1.25 },
+    { "w": 1366, "h": 768, "dpr": 1.0 },
+    { "w": 2560, "h": 1440, "dpr": 1.0 }
+  ],
+  "hardwareConcurrency": [4, 8, 12, 16],
+  "deviceMemory": [8],
+  "webgl": [
+    { "vendor": "Google Inc. (NVIDIA)", "renderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)" },
+    { "vendor": "Google Inc. (NVIDIA)", "renderer": "ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 (0x00001F82) Direct3D11 vs_5_0 ps_5_0, D3D11)" },
+    { "vendor": "Google Inc. (Intel)", "renderer": "ANGLE (Intel, Intel(R) UHD Graphics 620 (0x00005917) Direct3D11 vs_5_0 ps_5_0, D3D11)" },
+    { "vendor": "Google Inc. (AMD)", "renderer": "ANGLE (AMD, AMD Radeon RX 580 Series (0x000067DF) Direct3D11 vs_5_0 ps_5_0, D3D11)" }
+  ]
+}

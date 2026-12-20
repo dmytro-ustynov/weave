@@ -1,0 +1,21 @@
+[package]
+name = "weave-browser"
+description = "Browser driver for Weave: a trait plus a Chromium/CDP implementation"
+version.workspace = true
+edition.workspace = true
+publish = false
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "socks", "json", "stream"] }
+serde.workspace = true
+base64 = "0.22"
+chromey = "3"
+futures.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tempfile = "3"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }

@@ -1,0 +1,17 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "formatVersion": 1,
+  "name": "Scripts tour",
+  "description": "Calls lib/sum-orders as a step, then writes a report with a script. Run: weave run examples/scripts-tour.scenario.json -i dataDir=$PWD/examples/data",
+  "inputs": { "dataDir": { "type": "string", "required": true } },
+  "start": "sum",
+  "steps": [
+    { "id": "sum", "type": "flow.call",
+      "params": { "scenario": "lib/sum-orders", "inputs": { "folder": "{{inputs.dataDir}}" }, "into": "orders" },
+      "next": "report" },
+    { "id": "report", "type": "ext.script",
+      "params": { "script": "const line = { at: new Date().toISOString(), total: vars.orders.variables.total, rows: vars.orders.variables.rows };\ncsv.append('report.csv', [line]);\nreturn { reportLines: fs.readLines('report.csv').length - 1 };" },
+      "next": "done" },
+    { "id": "done", "type": "flow.end", "params": { "message": "total {{orders.variables.total}}, {{reportLines}} report line(s)" } }
+  ]
+}

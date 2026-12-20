@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Weave step tour</title>
+<style>
+  body { font: 15px system-ui, sans-serif; margin: 24px; }
+  .menu { position: relative; } .menu .items { display: none; position: absolute; background: #fff; } .menu:hover .items { display: block; }
+  #bottom { margin-top: 2400px; }
+</style></head>
+<body>
+  <h1>Weave step tour</h1>
+  <div class="menu"><span id="menu">Menu (hover me)</span><div class="items"><a id="secret-item" href="#">Hidden item</a></div></div>
+  <p><a id="popup" href="steps.html?tab=2" target="_blank">Open in a new tab</a></p>
+  <p><select id="lang" name="lang"><option value="en">English</option><option value="uk">Українська</option></select></p>
+  <p><input id="file" type="file" multiple> <span id="file-names"></span></p>
+  <p><a id="dl" href="data.csv" download>Download data.csv</a></p>
+  <p id="price">Total: 1 234,50 UAH (order #A-7781)</p>
+  <p id="bottom">The bottom of a long page.</p>
+  <script>
+    document.getElementById('file').addEventListener('change', (e) =>
+      document.getElementById('file-names').textContent = [...e.target.files].map((f) => f.name).join(', '));
+    document.getElementById('menu').addEventListener('mouseenter', () => document.body.dataset.hovered = 'yes');
+  </script>
+</body>
+</html>

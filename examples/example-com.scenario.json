@@ -1,0 +1,33 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "formatVersion": 1,
+  "name": "Open example.com, read the heading, save the page",
+  "inputs": {
+    "url": { "type": "string", "default": "https://example.com/" }
+  },
+  "variables": { "attempt": 0 },
+  "start": "open",
+  "steps": [
+    { "id": "open", "type": "browser.navigate",
+      "params": { "url": "{{inputs.url}}" },
+      "next": "heading" },
+    { "id": "heading", "type": "page.extract",
+      "params": { "target": { "css": "h1" }, "into": "heading" },
+      "next": "check" },
+    { "id": "check", "type": "flow.if",
+      "params": { "condition": "heading != ''" },
+      "then": "shot", "else": "retry" },
+    { "id": "retry", "type": "flow.retry",
+      "params": { "counter": "attempt", "max": 3, "goto": "open" },
+      "onExhausted": "fail" },
+    { "id": "shot", "type": "page.screenshot",
+      "params": { "path": "out/example.png" },
+      "next": "save" },
+    { "id": "save", "type": "page.save",
+      "params": { "format": "mhtml", "path": "out/example.mhtml" },
+      "next": "done" },
+    { "id": "done", "type": "flow.end", "params": { "status": "ok" } },
+    { "id": "fail", "type": "flow.end", "params": { "status": "error" } }
+  ],
+  "onError": { "screenshot": true, "goto": "fail" }
+}

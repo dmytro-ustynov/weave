@@ -1,0 +1,83 @@
+# Windows installers (.msi and setup .exe) for each release tag vX.Y.Z,
+# attached to the GitHub Release of that tag. Also runs by hand
+# (Actions > Windows installer > Run workflow) for an existing tag.
+name: Windows installer
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build, e.g. v0.2.0
+        required: true
+
+permissions:
+  contents: write  # create the release and upload its files
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the web UI
+        run: |
+          npm --prefix ui ci --no-audit --no-fund
+          npm --prefix ui run build
+
+      - name: Build the installers
+        shell: pwsh
+        run: |
+          # v0.2.0 -> 0.2.0. The MSI format only takes numeric versions.
+          $version = $env:TAG -replace '^v', ''
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "tag '$env:TAG' is not vMAJOR.MINOR.PATCH" }
+          "VERSION=$version" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          # The UI is built above; weave-desktop's build.rs uses it as is.
+          $env:WEAVE_UI_PREBUILT = '1'
+          @{ version = $version; build = @{ beforeBuildCommand = '' } } |
+            ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 tauri.release.json
+          $config = (Resolve-Path tauri.release.json).Path
+          Push-Location crates\weave-desktop
+          try {
+            npx --yes '@tauri-apps/cli@^2' build --bundles msi,nsis --config $config
+            if ($LASTEXITCODE -ne 0) { throw "tauri build failed with exit code $LASTEXITCODE" }
+          } finally { Pop-Location }
+          # Stable names, so download links do not depend on Tauri's naming.
+          New-Item -ItemType Directory -Force dist-windows | Out-Null
+          $msi = Get-ChildItem 'target\release\bundle\msi\*.msi' | Select-Object -First 1
+          $exe = Get-ChildItem 'target\release\bundle\nsis\*-setup.exe' | Select-Object -First 1
+          if (-not $msi -or -not $exe) { throw 'installers not found under target\release\bundle' }
+          Copy-Item $msi.FullName "dist-windows\weave-$version-x64.msi"
+          Copy-Item $exe.FullName "dist-windows\weave-$version-x64-setup.exe"
+
+      - name: Attach to the GitHub Release
+        shell: bash
+        run: |
+          # The release may already exist (made by the publish job); create it if not.
+          gh release view "$TAG" > /dev/null 2>&1 ||
+            gh release create "$TAG" --verify-tag --title "Weave $TAG" \
+              --notes "Weave $TAG. Windows installers are attached below." ||
+            gh release view "$TAG" > /dev/null  # someone else created it meanwhile
+          gh release upload "$TAG" dist-windows/* --clobber
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: weave-windows-${{ env.VERSION }}
+          path: dist-windows/

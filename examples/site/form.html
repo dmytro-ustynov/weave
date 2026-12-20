@@ -1,0 +1,12 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Weave test form</title></head>
+<body>
+  <h1>Sign up</h1>
+  <form id="f" onsubmit="event.preventDefault(); document.getElementById('result').textContent = 'Welcome, ' + document.getElementById('email').value;">
+    <input id="email" type="email" placeholder="email">
+    <button id="submit" type="submit">Create account</button>
+  </form>
+  <p id="result"></p>
+</body>
+</html>

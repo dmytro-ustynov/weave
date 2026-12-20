@@ -1,0 +1,8 @@
+{ "formatVersion": 1, "name": "Sum orders in a folder", "start": "sum",
+  "inputs": { "folder": { "type": "string", "required": true } },
+  "steps": [
+    { "id": "sum", "type": "ext.script", "params": { "file": "lib/sum-orders.js" }, "next": "check" },
+    { "id": "check", "type": "flow.if", "params": { "condition": "total > 0" }, "then": "ok", "else": "bad" },
+    { "id": "ok", "type": "flow.end", "params": { "message": "{{total}}" } },
+    { "id": "bad", "type": "flow.end", "params": { "status": "error", "message": "no orders in {{inputs.folder}}" } }
+  ] }

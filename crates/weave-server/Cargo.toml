@@ -1,0 +1,43 @@
+[package]
+name = "weave-server"
+description = "REST API and MCP server for Weave"
+version.workspace = true
+edition.workspace = true
+publish = false
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+weave-schema.workspace = true
+weave-browser.workspace = true
+weave-exec.workspace = true
+weave-profiles.workspace = true
+weave-sched.workspace = true
+axum.workspace = true
+rmcp.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+rust-embed = { version = "8", features = ["interpolate-folder-path"] }
+mime_guess = "2"
+base64 = "0.22"
+croner = "3"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+csv = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+hmac = "0.12"
+sha2 = "0.10"
+getrandom = "0.3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
+rustls-pki-types = { version = "1.12", features = ["std"] }
+futures.workspace = true
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

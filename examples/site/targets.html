@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Weave targets test</title>
+<style>
+  body { font: 15px system-ui, sans-serif; margin: 24px; }
+  section { border: 1px solid #ccc; padding: 12px; margin: 12px 0; }
+  .box { width: 90px; height: 60px; display: inline-block; border: 2px dashed #888; margin-right: 12px; vertical-align: top; }
+  #card { background: #cde; cursor: grab; }
+  #track { position: relative; width: 300px; height: 24px; background: #eee; }
+  #knob { position: absolute; left: 0; top: 0; width: 24px; height: 24px; background: #36c; cursor: pointer; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<h1>Targets</h1>
+
+<section id="text">
+  <p>Click the <button class="x-91f">Sign in</button> button. <button class="hidden">Sign in</button></p>
+  <a href="#next" class="nav-3a">Next page</a>
+  <span id="clicked"></span>
+</section>
+
+<section id="form">
+  <label for="email">Email address</label> <input id="email" type="email">
+  <label>Password <input type="password"></label>
+  <input aria-label="Search the site" type="search">
+  <input placeholder="Your city" id="city">
+  <select id="lang"><option value="en">English</option><option value="uk">Українська</option></select>
+  <div role="button" tabindex="0" id="fake">Fancy button</div>
+</section>
+
+<section id="shadow">
+  <shadow-card></shadow-card>
+</section>
+
+<section id="frames">
+  <iframe id="same" src="frames/inner.html" width="320" height="90"></iframe>
+  <iframe id="other" width="320" height="90"></iframe>
+</section>
+
+<section id="drag">
+  <div class="box" id="card" draggable="true">Card</div>
+  <div class="box" id="bin">Drop here</div>
+  <div id="track"><div id="knob"></div></div>
+  <span id="dragResult"></span> <span id="slider">0</span>
+</section>
+
+<script>
+  const log = (k, v) => { document.body.dataset[k] = v; };
+  document.querySelector('#text button').addEventListener('click', (e) => {
+    document.getElementById('clicked').textContent = 'signed in';
+    log('click', `${Math.round(e.offsetX)},${Math.round(e.offsetY)}`);
+  });
+  document.getElementById('fake').addEventListener('click', () => log('fake', 'yes'));
+  let moves = 0;
+  document.addEventListener('mousemove', () => { moves++; log('moves', moves); });
+  let keys = 0;
+  document.addEventListener('keydown', () => { keys++; log('keys', keys); });
+
+  customElements.define('shadow-card', class extends HTMLElement {
+    constructor() {
+      super();
+      const root = this.attachShadow({ mode: 'open' });
+      root.innerHTML = '<p>Inside shadow</p><input class="deep" placeholder="Shadow input"><button>Shadow OK</button>';
+      root.querySelector('button').addEventListener('click', () => log('shadow', root.querySelector('input').value));
+    }
+  });
+
+  // Cross-origin frame: same files on another port (?port=…).
+  const port = new URLSearchParams(location.search).get('otherPort');
+  if (port) document.getElementById('other').src = `http://127.0.0.1:${port}/frames/inner.html`;
+
+  const card = document.getElementById('card');
+  const bin = document.getElementById('bin');
+  card.addEventListener('dragstart', (e) => e.dataTransfer.setData('text/plain', 'card'));
+  bin.addEventListener('dragover', (e) => e.preventDefault());
+  bin.addEventListener('drop', (e) => { e.preventDefault(); document.getElementById('dragResult').textContent = 'dropped ' + e.dataTransfer.getData('text/plain'); });
+
+  const knob = document.getElementById('knob');
+  let dragging = null;
+  knob.addEventListener('mousedown', (e) => { dragging = { x: e.clientX, left: knob.offsetLeft }; });
+  document.addEventListener('mousemove', (e) => {
+    if (!dragging) return;
+    const left = Math.max(0, Math.min(276, dragging.left + e.clientX - dragging.x));
+    knob.style.left = left + 'px';
+    document.getElementById('slider').textContent = Math.round(left / 276 * 100);
+  });
+  document.addEventListener('mouseup', () => { dragging = null; });
+</script>
+</body>
+</html>

@@ -1,0 +1,32 @@
+# Rust
+/target
+
+# Web UI
+/ui/node_modules
+/ui/dist
+*.tsbuildinfo
+
+# Tauri generated files
+/tauri.release.json
+/release.env
+/dist-windows
+/rustup-init.exe
+/crates/weave-desktop/gen
+
+# Runtime data: run output, browser profiles (contain cookies and sessions)
+/out
+/profiles
+*.weaveprofile
+
+# Secrets and local settings
+.env
+secrets.json
+.env.*
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+

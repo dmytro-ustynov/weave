@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Captcha test page</title></head>
+<body>
+  <h1>Captcha test page</h1>
+  <p>A stand-in for a reCAPTCHA widget, to test <code>captcha.solve</code> against a mock service.</p>
+  <form id="f">
+    <div class="g-recaptcha" data-sitekey="6Lc-test-site-key" data-callback="onSolved"></div>
+    <textarea name="g-recaptcha-response" style="display:none"></textarea>
+    <p><img id="code" alt="code" width="120" height="40" src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='120' height='40'><text x='10' y='28' font-size='24'>W3AVE</text></svg>"></p>
+    <p><input id="code-input" name="code"></p>
+  </form>
+  <p id="state">waiting</p>
+  <script>
+    function onSolved(token) { document.getElementById('state').textContent = 'solved: ' + token; }
+  </script>
+</body>
+</html>

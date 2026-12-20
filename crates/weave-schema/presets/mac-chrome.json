@@ -1,0 +1,23 @@
+{
+  "name": "mac-chrome",
+  "description": "Chrome on an Apple Silicon Mac",
+  "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{chromeMajor}.0.0.0 Safari/537.36",
+  "platform": "MacIntel",
+  "uaPlatform": "macOS",
+  "platformVersions": ["14.7.1", "15.1.0", "15.3.2", "15.5.0"],
+  "architecture": "arm",
+  "screens": [
+    { "w": 1440, "h": 900, "dpr": 2.0 },
+    { "w": 1470, "h": 956, "dpr": 2.0 },
+    { "w": 1512, "h": 982, "dpr": 2.0 },
+    { "w": 1728, "h": 1117, "dpr": 2.0 }
+  ],
+  "hardwareConcurrency": [8, 10, 12],
+  "deviceMemory": [8],
+  "webgl": [
+    { "vendor": "Google Inc. (Apple)", "renderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)" },
+    { "vendor": "Google Inc. (Apple)", "renderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M2, Unspecified Version)" },
+    { "vendor": "Google Inc. (Apple)", "renderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M1 Pro, Unspecified Version)" },
+    { "vendor": "Google Inc. (Apple)", "renderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M3, Unspecified Version)" }
+  ]
+}

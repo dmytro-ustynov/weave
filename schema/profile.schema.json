@@ -1,0 +1,236 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Profile",
+  "description": "Manifest of a browser profile (`profile.json`). Chromium's own data\n(cookies, storage, cache) lives next to it in `user-data/`.",
+  "type": "object",
+  "properties": {
+    "browser": {
+      "$ref": "#/$defs/BrowserSpec",
+      "default": {
+        "engine": "chromium",
+        "headless": true
+      }
+    },
+    "fingerprint": {
+      "$ref": "#/$defs/Fingerprint",
+      "default": {}
+    },
+    "id": {
+      "type": "string"
+    },
+    "proxy": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Proxy"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "tags": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "variables": {
+      "type": "object",
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "id"
+  ],
+  "$defs": {
+    "BrowserSpec": {
+      "type": "object",
+      "properties": {
+        "engine": {
+          "type": "string",
+          "default": "chromium"
+        },
+        "executable": {
+          "description": "Explicit browser executable; auto-detected when absent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "headless": {
+          "type": "boolean",
+          "default": true
+        },
+        "version": {
+          "description": "Pinned Chrome for Testing build from the browsers folder, e.g.\n`131.0.6778.204` (or a milestone like `131` for the newest installed\nbuild of it). Install with `weave browser install`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Fingerprint": {
+      "type": "object",
+      "properties": {
+        "architecture": {
+          "description": "`arm` or `x86`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "deviceMemory": {
+          "description": "GiB, as `navigator.deviceMemory` reports it (0.25 to 8).",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "hardwareConcurrency": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "locale": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "noiseSeed": {
+          "description": "Seed for canvas, audio and WebGL noise; stable per profile.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "platform": {
+          "description": "`navigator.platform`, e.g. `MacIntel`, `Win32`, `Linux x86_64`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "platformVersion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "preset": {
+          "description": "Built-in preset (`weave fingerprint list`). Fields left out here are\nfilled from the preset, picked by `noiseSeed`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "screen": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Screen"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timezone": {
+          "description": "IANA zone, or `auto-from-proxy`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "uaPlatform": {
+          "description": "Client-hints platform: `macOS`, `Windows` or `Linux`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "userAgent": {
+          "description": "May contain `{chromeVersion}` or `{chromeMajor}`, filled in with the\nreal browser's version at launch.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "webgl": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Webgl"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Proxy": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "description": "`http://`, `https://` or `socks5://` URL. Put passwords in\n`{{secret:name}}` references, never in plain text.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "url"
+      ]
+    },
+    "Screen": {
+      "type": "object",
+      "properties": {
+        "dpr": {
+          "type": "number",
+          "format": "double",
+          "default": 1.0
+        },
+        "h": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "w": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "w",
+        "h"
+      ]
+    },
+    "Webgl": {
+      "description": "What `WEBGL_debug_renderer_info` reports.",
+      "type": "object",
+      "properties": {
+        "renderer": {
+          "type": "string"
+        },
+        "vendor": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "vendor",
+        "renderer"
+      ]
+    }
+  }
+}

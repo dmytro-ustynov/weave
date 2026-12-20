@@ -1,0 +1,24 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "formatVersion": 1,
+  "name": "Fingerprint check",
+  "description": "Prints what a page can learn about the browser. Compare runs with different profiles or presets.",
+  "inputs": {
+    "url": { "type": "string", "default": "about:blank", "description": "Page to inspect from" }
+  },
+  "start": "open",
+  "steps": [
+    { "id": "open", "type": "browser.navigate", "params": { "url": "{{inputs.url}}" }, "next": "probe" },
+    {
+      "id": "probe",
+      "type": "page.evaluate",
+      "params": {
+        "into": "browser",
+        "script": "(async () => { const gl = document.createElement('canvas').getContext('webgl'); const dbg = gl && gl.getExtension('WEBGL_debug_renderer_info'); const c = document.createElement('canvas'); c.width = 120; c.height = 30; const x = c.getContext('2d'); x.font = '16px Arial'; x.fillText('weave fingerprint', 2, 20); const data = c.toDataURL(); let h = 0; for (let i = 0; i < data.length; i++) h = (h * 31 + data.charCodeAt(i)) | 0; const hints = navigator.userAgentData ? await navigator.userAgentData.getHighEntropyValues(['platform','platformVersion','architecture','fullVersionList']) : null; return { userAgent: navigator.userAgent, platform: navigator.platform, languages: navigator.languages, webdriver: navigator.webdriver, cores: navigator.hardwareConcurrency, memory: navigator.deviceMemory, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, screen: [screen.width, screen.height, screen.availWidth, screen.availHeight, devicePixelRatio], webgl: dbg ? [gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL), gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)] : null, canvasHash: h, chrome: typeof window.chrome, clientHints: hints && { brands: hints.brands.map(b => b.brand + ' ' + b.version), platform: hints.platform, platformVersion: hints.platformVersion, architecture: hints.architecture }, toStringLooksNative: HTMLCanvasElement.prototype.toDataURL.toString().includes('[native code]') }; })()"
+      },
+      "next": "done"
+    },
+    { "id": "done", "type": "flow.end", "params": { "status": "ok" } }
+  ],
+  "layout": {}
+}

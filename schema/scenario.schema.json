@@ -1,0 +1,280 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Scenario",
+  "description": "A scenario file: a graph of steps plus its inputs and variables.",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "description": "URL of the JSON Schema this file follows (editor hint only).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "description": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "formatVersion": {
+      "description": "File format version; see `weave_schema::FORMAT_VERSION`.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "inputs": {
+      "description": "Named inputs supplied by the caller (GUI, CLI, API or MCP).",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/InputSpec"
+      }
+    },
+    "layout": {
+      "description": "Editor node positions; ignored by the engine.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "maxItems": 2,
+        "minItems": 2
+      }
+    },
+    "name": {
+      "type": "string"
+    },
+    "onError": {
+      "description": "Scenario-wide error handling, used when a step has no `onError`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ErrorPolicy"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "outputs": {
+      "description": "Files this scenario saves its results to, such as\n`\"{{inputs.csvPath}}\"`. Templates use input defaults; the editor lists\nthese under the scenario's results. Ignored by the engine.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "profile": {
+      "description": "Which browser profile to run under.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProfileBinding"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "start": {
+      "description": "Id of the first step.",
+      "type": "string"
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Step"
+      }
+    },
+    "variableNotes": {
+      "description": "What each variable is for, shown in the editor's Variables tab.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "variables": {
+      "description": "Scenario variables and their initial values.",
+      "type": "object",
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "formatVersion",
+    "name",
+    "start",
+    "steps"
+  ],
+  "$defs": {
+    "ErrorPolicy": {
+      "type": "object",
+      "properties": {
+        "goto": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "screenshot": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "InputSpec": {
+      "type": "object",
+      "properties": {
+        "default": true,
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "required": {
+          "type": "boolean",
+          "default": false
+        },
+        "type": {
+          "$ref": "#/$defs/InputType"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "InputType": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "string",
+            "number",
+            "boolean",
+            "list",
+            "object"
+          ]
+        },
+        {
+          "description": "Never written to logs; resolved from the secret store.",
+          "type": "string",
+          "const": "secret"
+        }
+      ]
+    },
+    "ProfileBinding": {
+      "type": "object",
+      "properties": {
+        "fallback": {
+          "description": "Used when no profile is supplied, e.g. `\"new:desktop-mac-chrome\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "use": {
+          "description": "`\"input\"` (caller chooses), a profile id, or `\"pool:<tag>\"`.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "use"
+      ]
+    },
+    "Step": {
+      "description": "One node of the scenario graph.",
+      "type": "object",
+      "properties": {
+        "body": {
+          "description": "First step of a loop's body (`flow.loop`, `flow.forEach`). The body's\nlast step points back to the loop step; `next` runs when it is done.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "else": {
+          "description": "Branch taken when a `flow.if` condition is false.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "log": {
+          "description": "Line written to the run log after this step succeeds, such as\n`\"Got {{title}} for {{inputs.email}}\"`. Skipped when a `{{name}}` in it\nis missing or empty; `{{name?}}` is left blank instead.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "logError": {
+          "description": "Line written to the run log when this step fails, before `onError`.\n`{{lastError}}` holds the error. Same rules as `log`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "next": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "note": {
+          "description": "Free-text comment for people reading the file.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "onError": {
+          "description": "Step to jump to if this step fails.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "onExhausted": {
+          "description": "Step to jump to when a `flow.retry` runs out of attempts.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "params": {
+          "description": "Type-specific parameters; checked against the step catalogue."
+        },
+        "then": {
+          "description": "Branch taken when a `flow.if` condition is true.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeoutMs": {
+          "description": "Per-step timeout in milliseconds.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "type": {
+          "description": "Step type, `family.action`, e.g. `browser.navigate`.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type"
+      ]
+    }
+  }
+}

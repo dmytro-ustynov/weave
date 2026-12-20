@@ -1,0 +1,42 @@
+[package]
+name = "weave-exec"
+description = "Scenario graph runner for Weave"
+version.workspace = true
+edition.workspace = true
+publish = false
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+weave-schema.workspace = true
+weave-browser.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+regex = "1"
+base64 = "0.22"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "socks", "gzip", "brotli", "json", "stream"] }
+futures.workspace = true
+rmcp.workspace = true
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
+rustls-platform-verifier = "0.7"
+mail-parser = "0.11"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+rquickjs = "0.15"
+glob = "0.3"
+csv = "1"
+md5 = { package = "md-5", version = "0.10" }
+calamine = { version = "0.38", features = ["dates"] }
+rust_xlsxwriter = "0.106"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "mysql", "tls-rustls-aws-lc-rs", "json", "chrono"] }
+jsonwebtoken = { version = "10", default-features = false, features = ["use_pem", "aws_lc_rs"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }

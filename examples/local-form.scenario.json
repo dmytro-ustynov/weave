@@ -1,0 +1,29 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "formatVersion": 1,
+  "name": "Fill the local test form and save the result",
+  "description": "Runs offline against examples/site/form.html. Pass the page URL as the 'url' input.",
+  "inputs": {
+    "url": { "type": "string", "required": true },
+    "email": { "type": "string", "default": "test@example.com" }
+  },
+  "start": "open",
+  "steps": [
+    { "id": "open", "type": "browser.navigate", "params": { "url": "{{inputs.url}}" }, "next": "type" },
+    { "id": "type", "type": "input.type",
+      "params": { "target": { "css": "#email" }, "text": "{{inputs.email}}" }, "next": "submit" },
+    { "id": "submit", "type": "input.click", "params": { "target": { "css": "#submit" } }, "next": "wait" },
+    { "id": "wait", "type": "flow.wait", "params": { "ms": 200 }, "next": "read" },
+    { "id": "read", "type": "page.extract",
+      "params": { "target": { "css": "#result" }, "into": "result" }, "next": "check" },
+    { "id": "check", "type": "flow.if",
+      "params": { "condition": "result contains inputs.email" }, "then": "title", "else": "fail" },
+    { "id": "title", "type": "page.evaluate",
+      "params": { "script": "document.title", "into": "title" }, "next": "shot" },
+    { "id": "shot", "type": "page.screenshot", "params": { "path": "form.png", "fullPage": true }, "next": "mhtml" },
+    { "id": "mhtml", "type": "page.save", "params": { "format": "mhtml", "path": "form.mhtml" }, "next": "pdf" },
+    { "id": "pdf", "type": "page.save", "params": { "format": "pdf", "path": "form.pdf" }, "next": "done" },
+    { "id": "done", "type": "flow.end", "params": { "status": "ok", "message": "{{result}}" } },
+    { "id": "fail", "type": "flow.end", "params": { "status": "error", "message": "unexpected result: {{result}}" } }
+  ]
+}

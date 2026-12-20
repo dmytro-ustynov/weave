@@ -1,0 +1,8 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Inner frame</title></head>
+<body style="font: 14px system-ui; margin: 6px">
+  <input name="q" placeholder="Frame search">
+  <button onclick="document.body.dataset.done = document.querySelector('input').value">Go</button>
+  <span id="where"></span>
+  <script>document.getElementById('where').textContent = location.port;</script>
+</body></html>

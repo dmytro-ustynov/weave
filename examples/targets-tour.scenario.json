@@ -1,0 +1,37 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "formatVersion": 1,
+  "name": "Targets tour",
+  "description": "Every way to name an element: text, label, role, XPath, shadow DOM, iframes (same and cross-origin), fallbacks and drag. Serve examples/site twice: python3 -m http.server 8765 -d examples/site and python3 -m http.server 8766 -d examples/site.",
+  "inputs": {
+    "base": { "type": "string", "default": "http://127.0.0.1:8765" },
+    "otherPort": { "type": "string", "default": "8766" }
+  },
+  "start": "open",
+  "steps": [
+    { "id": "open", "type": "browser.navigate", "params": { "url": "{{inputs.base}}/targets.html?otherPort={{inputs.otherPort}}" }, "next": "signIn" },
+    { "id": "signIn", "type": "input.click", "note": "Two buttons say 'Sign in'; text targets skip the hidden one.", "params": { "target": { "text": "Sign in" } }, "next": "readSignIn" },
+    { "id": "readSignIn", "type": "page.extract", "params": { "target": "#clicked", "into": "signedIn" }, "next": "email" },
+    { "id": "email", "type": "input.type", "params": { "target": { "label": "Email address" }, "text": "me@example.com" }, "next": "password" },
+    { "id": "password", "type": "input.type", "params": { "target": { "label": "Password" }, "text": "Hunter2!" }, "next": "search" },
+    { "id": "search", "type": "input.type", "params": { "target": { "label": "Search the site" }, "text": "weave" }, "next": "city" },
+    { "id": "city", "type": "input.type", "params": { "target": { "label": "Your city" }, "text": "Київ" }, "next": "lang" },
+    { "id": "lang", "type": "input.selectOption", "params": { "target": "#lang", "value": "Українська" }, "next": "fancy" },
+    { "id": "fancy", "type": "input.click", "params": { "target": { "role": "button", "name": "Fancy button" } }, "next": "nextLink" },
+    { "id": "nextLink", "type": "input.click", "params": { "target": "//a[contains(., 'Next')]" }, "next": "shadowType" },
+    { "id": "shadowType", "type": "input.type", "params": { "target": "shadow-card >>> input.deep", "text": "deep text" }, "next": "shadowOk" },
+    { "id": "shadowOk", "type": "input.click", "params": { "target": { "role": "button", "name": "Shadow OK" } }, "next": "waitSame" },
+    { "id": "waitSame", "type": "browser.waitFor", "params": { "target": { "css": "input[name=q]", "frame": "#same" } }, "next": "typeSame" },
+    { "id": "typeSame", "type": "input.type", "params": { "target": { "label": "Frame search", "frame": "#same" }, "text": "same origin" }, "next": "goSame" },
+    { "id": "goSame", "type": "input.click", "params": { "target": { "text": "Go", "exact": true, "frame": "#same" } }, "next": "readSame" },
+    { "id": "readSame", "type": "page.extract", "params": { "target": { "css": "input[name=q]", "frame": "#same" }, "into": "sameValue" }, "next": "waitOther" },
+    { "id": "waitOther", "type": "browser.waitFor", "params": { "target": { "css": "input[name=q]", "frame": "#other" } }, "next": "typeOther" },
+    { "id": "typeOther", "type": "input.type", "params": { "target": { "css": "input[name=q]", "frame": "#other" }, "text": "other origin" }, "next": "readOther" },
+    { "id": "readOther", "type": "page.extract", "params": { "target": { "css": "input[name=q]", "frame": "#other" }, "into": "otherValue" }, "next": "dropCard" },
+    { "id": "dropCard", "type": "input.drag", "params": { "target": "#card", "to": "#bin" }, "next": "slide" },
+    { "id": "slide", "type": "input.drag", "params": { "target": "#knob", "x": 138, "y": 0 }, "next": "fallback" },
+    { "id": "fallback", "type": "input.click", "params": { "target": { "any": ["#gone-after-redesign", { "role": "button", "name": "Sign in" }] } }, "next": "check" },
+    { "id": "check", "type": "page.evaluate", "params": { "into": "result", "script": "({ signedIn: document.getElementById('clicked').textContent, email: document.getElementById('email').value, password: document.querySelector('input[type=password]').value, search: document.querySelector('input[type=search]').value, city: document.getElementById('city').value, lang: document.getElementById('lang').value, fake: document.body.dataset.fake, hash: location.hash, shadow: document.body.dataset.shadow, drop: document.getElementById('dragResult').textContent, slider: Number(document.getElementById('slider').textContent), moves: Number(document.body.dataset.moves || 0), keys: Number(document.body.dataset.keys || 0) })" }, "next": "done" },
+    { "id": "done", "type": "flow.end", "params": { "message": "{{result.drop}} / slider {{result.slider}} / same {{sameValue}} / other {{otherValue}}" } }
+  ]
+}

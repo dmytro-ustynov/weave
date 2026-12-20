@@ -1,0 +1,38 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "formatVersion": 1,
+  "name": "Step tour",
+  "description": "Uses most step types against examples/site. Serve it first: python3 -m http.server 8765 -d examples/site",
+  "inputs": {
+    "base": { "type": "string", "default": "http://127.0.0.1:8765", "description": "Where examples/site is served" },
+    "siteDir": { "type": "string", "required": true, "description": "Absolute path of examples/site, for the upload" }
+  },
+  "start": "open",
+  "steps": [
+    { "id": "open", "type": "browser.navigate", "params": { "url": "{{inputs.base}}/steps.html" }, "next": "viewport" },
+    { "id": "viewport", "type": "browser.setViewport", "params": { "width": 1280, "height": 800 }, "next": "hover" },
+    { "id": "hover", "type": "input.hover", "params": { "target": { "css": "#menu" } }, "next": "hovered" },
+    { "id": "hovered", "type": "page.evaluate", "params": { "script": "document.body.dataset.hovered", "into": "hovered" }, "next": "scroll" },
+    { "id": "scroll", "type": "input.scroll", "params": { "target": { "css": "#bottom" } }, "next": "scrolled" },
+    { "id": "scrolled", "type": "page.evaluate", "params": { "script": "scrollY > 1000", "into": "scrolled" }, "next": "lang" },
+    { "id": "lang", "type": "input.selectOption", "params": { "target": { "css": "#lang" }, "value": "uk" }, "next": "upload" },
+    { "id": "upload", "type": "input.uploadFile", "params": { "target": { "css": "#file" }, "path": ["{{inputs.siteDir}}/data.csv", "{{inputs.siteDir}}/api.json"] }, "next": "uploaded" },
+    { "id": "uploaded", "type": "page.extract", "params": { "target": { "css": "#file-names" }, "into": "uploaded" }, "next": "clickDownload" },
+    { "id": "clickDownload", "type": "net.download", "params": { "target": { "css": "#dl" }, "path": "downloads/clicked.csv", "into": "clicked" }, "next": "urlDownload" },
+    { "id": "urlDownload", "type": "net.download", "params": { "url": "{{inputs.base}}/data.csv", "path": "downloads/direct.csv", "into": "direct" }, "next": "api" },
+    { "id": "api", "type": "net.httpRequest", "params": { "url": "{{inputs.base}}/api.json", "into": "api" }, "next": "price" },
+    { "id": "price", "type": "page.extract", "params": { "target": { "css": "#price" }, "into": "priceText" }, "next": "order" },
+    { "id": "order", "type": "data.regex", "params": { "input": "{{priceText}}", "pattern": "#([A-Z]-\\d+)", "into": "orderId" }, "next": "append" },
+    { "id": "append", "type": "data.appendFile", "params": { "path": "results.txt", "text": "{{orderId}};{{api.body.items.1.name}}" }, "next": "read" },
+    { "id": "read", "type": "data.readFile", "params": { "path": "results.txt", "lines": true, "into": "lines" }, "next": "script" },
+    { "id": "script", "type": "ext.runScript", "params": { "script": "return { itemCount: vars.api.body.items.length, orderLower: vars.orderId.toLowerCase() };" }, "next": "popup" },
+    { "id": "popup", "type": "input.click", "params": { "target": { "css": "#popup" } }, "next": "pause" },
+    { "id": "pause", "type": "flow.wait", "params": { "ms": 500 }, "next": "toPopup" },
+    { "id": "toPopup", "type": "browser.switchTab", "params": { "index": 1 }, "next": "popupUrl" },
+    { "id": "popupUrl", "type": "data.set", "params": { "name": "popupUrl", "value": "{{pageUrl}}" }, "next": "closePopup" },
+    { "id": "closePopup", "type": "browser.closeTab", "params": {}, "next": "newTab" },
+    { "id": "newTab", "type": "browser.newTab", "params": { "url": "{{inputs.base}}/steps.html?tab=new" }, "next": "closeNew" },
+    { "id": "closeNew", "type": "browser.closeTab", "params": {}, "next": "done" },
+    { "id": "done", "type": "flow.end", "params": { "status": "ok", "message": "order {{orderId}}, {{itemCount}} items" } }
+  ]
+}

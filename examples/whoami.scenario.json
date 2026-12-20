@@ -1,0 +1,17 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "formatVersion": 1,
+  "name": "Report what the browser looks like from inside the page",
+  "description": "Checks that a profile's fingerprint settings are applied. Works offline.",
+  "start": "open",
+  "steps": [
+    { "id": "open", "type": "browser.navigate", "params": { "url": "about:blank" }, "next": "probe" },
+    { "id": "probe", "type": "page.evaluate",
+      "params": {
+        "script": "({ userAgent: navigator.userAgent, language: navigator.language, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, screen: [screen.width, screen.height], webdriver: navigator.webdriver })",
+        "into": "browser"
+      },
+      "next": "done" },
+    { "id": "done", "type": "flow.end", "params": { "message": "{{browser.timezone}} {{browser.language}}" } }
+  ]
+}

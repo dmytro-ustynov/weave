@@ -1,0 +1,62 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "formatVersion": 1,
+  "name": "Data tour",
+  "description": "Loops, switch, shared lists and tables, parsing, text tools, Excel and SQLite. Serve examples/site first: python3 -m http.server 8765 -d examples/site",
+  "inputs": {
+    "base": { "type": "string", "default": "http://127.0.0.1:8765", "description": "Where examples/site is served" }
+  },
+  "variables": { "seen": 0 },
+  "start": "reset",
+  "steps": [
+    { "id": "reset", "type": "data.list", "params": { "op": "clear", "path": "data-tour/queue.txt" }, "next": "fill" },
+    { "id": "fill", "type": "data.list",
+      "params": { "op": "add", "path": "data-tour/queue.txt", "value": ["anna", "bob", "carl"] }, "next": "api" },
+
+    { "id": "api", "type": "net.httpRequest", "params": { "url": "{{inputs.base}}/api.json", "into": "resp" }, "next": "names" },
+    { "id": "names", "type": "data.parse",
+      "params": { "input": "{{resp}}", "json": "$.items[*].name", "all": true, "into": "names" }, "next": "page" },
+    { "id": "page", "type": "net.httpRequest", "params": { "url": "{{inputs.base}}/steps.html", "into": "html" }, "next": "heading" },
+    { "id": "heading", "type": "data.parse",
+      "params": { "input": "{{html}}", "css": "h1", "into": "heading" }, "next": "each" },
+
+    { "id": "each", "type": "flow.forEach", "params": { "items": "{{names}}", "as": "name" },
+      "body": "kind", "next": "rounds", "note": "Runs the body once per name, then goes on to 'rounds'." },
+    { "id": "kind", "type": "flow.switch",
+      "params": { "value": "{{name}}", "cases": { "first": "markFirst" } },
+      "next": "markOther", "note": "next is the default when no case matches" },
+    { "id": "markFirst", "type": "data.set", "params": { "name": "label", "value": "the first one" }, "next": "row" },
+    { "id": "markOther", "type": "data.set", "params": { "name": "label", "value": "another one" }, "next": "row" },
+    { "id": "row", "type": "data.table",
+      "params": { "op": "add", "path": "data-tour/names.csv", "row": { "name": "{{name}}", "label": "{{label}}", "index": "{{index}}" } },
+      "next": "each" },
+
+    { "id": "rounds", "type": "flow.loop", "params": { "times": 3, "counter": "round" }, "body": "take", "next": "person" },
+    { "id": "take", "type": "data.list",
+      "params": { "op": "take", "path": "data-tour/queue.txt", "into": "login" }, "next": "count",
+      "onError": "person", "note": "An empty list fails the step; onError leaves the loop." },
+    { "id": "count", "type": "data.global", "params": { "op": "incr", "name": "dataTourTaken", "into": "taken" }, "next": "greet" },
+    { "id": "greet", "type": "data.text",
+      "params": { "op": "spin", "input": "{Hi|Hello|Hey} {{login}}, round {{round}}", "into": "greeting" },
+      "log": "{{greeting}}", "next": "rounds" },
+
+    { "id": "person", "type": "data.fake", "params": { "locale": "uk", "domain": "example.com" }, "next": "slug" },
+    { "id": "slug", "type": "data.text",
+      "params": { "op": "translit", "input": "{{person.fullName}}", "into": "latinName" }, "next": "sum" },
+    { "id": "sum", "type": "data.text", "params": { "op": "math", "input": "round(({{taken}} * 10) / 3, 2)", "into": "score" }, "next": "rows" },
+
+    { "id": "rows", "type": "data.table", "params": { "op": "read", "path": "data-tour/names.csv", "into": "table" }, "next": "xlsx" },
+    { "id": "xlsx", "type": "data.excelWrite", "params": { "path": "data-tour/names.xlsx", "sheet": "Names", "rows": "{{table}}" }, "next": "back" },
+    { "id": "back", "type": "data.excelRead", "params": { "path": "data-tour/names.xlsx", "sheet": "Names", "into": "fromExcel" }, "next": "db" },
+    { "id": "db", "type": "data.sql",
+      "params": { "url": "sqlite:data-tour/tour.db", "query": "CREATE TABLE IF NOT EXISTS people (name TEXT, email TEXT)" }, "next": "insert" },
+    { "id": "insert", "type": "data.sql",
+      "params": { "url": "sqlite:data-tour/tour.db", "query": "INSERT INTO people VALUES (?, ?)", "params": ["{{latinName}}", "{{person.email}}"] },
+      "next": "select" },
+    { "id": "select", "type": "data.sql",
+      "params": { "url": "sqlite:data-tour/tour.db", "query": "SELECT count(*) AS n FROM people", "into": "dbRows" },
+      "log": "{{heading}}: {{fromExcel.1.name}} is {{fromExcel.1.label}}; {{dbRows.0.n}} people in the database",
+      "next": "done" },
+    { "id": "done", "type": "flow.end", "params": { "status": "ok" } }
+  ]
+}
