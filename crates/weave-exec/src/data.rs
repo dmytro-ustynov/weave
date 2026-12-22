@@ -77,7 +77,7 @@ pub(crate) async fn exec<D: BrowserDriver>(
         }
         "data.sql" => {
             let url = r.render(step, "url")?;
-            let url = sql_url(r, &url);
+            let url = sql_url(&r.files(), &url)?;
             let query = r.render(step, "query")?;
             let params = match step.params.get("params") {
                 None | Some(Value::Null) => Vec::new(),
@@ -87,7 +87,7 @@ pub(crate) async fn exec<D: BrowserDriver>(
                     other => vec![other],
                 },
             };
-            let out = sql::run(&url, &query, params)
+            let out = sql::run_with_policy(&url, &query, params, r.env.allow_host_files)
                 .await
                 .map_err(|e| StepError::Data(r.secrets.mask(&e)))?;
             let into = into(r, step, "rows")?;
@@ -98,24 +98,22 @@ pub(crate) async fn exec<D: BrowserDriver>(
             let op = r.render(step, "op")?;
             let spreadsheet = sheets::spreadsheet_id(&r.render(step, "spreadsheet")?);
             let range = r.render(step, "range")?;
-            let credentials = match r.opt_render(step, "credentials")? {
+            let credentials = match r
+                .opt_render(step, "credentials")?
+                .or_else(|| std::env::var("WEAVE_GOOGLE_CREDENTIALS").ok())
+            {
                 Some(c) if c.trim_start().starts_with('{') => c,
                 Some(path) => {
-                    let p = r.resolve_path(&path);
+                    let p = r.resolve_path(&path)?;
                     tokio::fs::read_to_string(&p)
                         .await
                         .map_err(|e| file_err(&p, e))?
                 }
-                None => std::env::var("WEAVE_GOOGLE_CREDENTIALS")
-                    .ok()
-                    .map(|p| std::fs::read_to_string(&p).unwrap_or(p))
-                    .ok_or_else(|| {
-                        StepError::Params(
-                            "'credentials' (a service-account JSON file or a secret holding it) \
-                             is missing, and WEAVE_GOOGLE_CREDENTIALS is not set"
-                                .into(),
-                        )
-                    })?,
+                None => {
+                    return Err(StepError::Params(
+                        "Missing credentials or WEAVE_GOOGLE_CREDENTIALS".into(),
+                    ));
+                }
             };
             let values = match op.as_str() {
                 "append" | "update" | "write" => rows_param(r, step, "values")?,
@@ -143,22 +141,75 @@ pub(crate) async fn exec<D: BrowserDriver>(
     }
 }
 
-/// `{{secret:name}}` is already rendered; a bare SQLite file name is made
-/// relative to the output folder.
-fn sql_url<D: BrowserDriver>(r: &Runner<'_, D>, url: &str) -> String {
-    match url.strip_prefix("sqlite:") {
-        Some(rest) if !rest.starts_with("//") && !rest.starts_with(':') => {
-            let (file, query) = rest.split_once('?').unwrap_or((rest, ""));
-            let path = r.resolve_path(file);
-            let mut url = format!("sqlite://{}", path.display());
-            if !query.is_empty() {
-                url.push('?');
-                url.push_str(query);
+/// Parse with SQLx first so percent escapes and both SQLite URL forms
+/// are interpreted exactly as they will be when opening the connection.
+fn sql_url(files: &crate::files::Files, url: &str) -> Result<String, StepError> {
+    // SQLx can also load local TLS credentials from network database URLs.
+    if !url.starts_with("sqlite:") {
+        let Ok(mut parsed) = reqwest::Url::parse(url) else {
+            return Ok(url.to_owned());
+        };
+        if let Some(host) = parsed.host_str() {
+            let decoded = percent_encoding::percent_decode_str(host).decode_utf8_lossy();
+            if decoded.starts_with('/') {
+                files.resolve(&decoded).map_err(StepError::Params)?;
             }
-            url
         }
-        _ => url.to_owned(),
+        let mut pairs = parsed.query_pairs().into_owned().collect::<Vec<_>>();
+        let mut changed = false;
+        for (key, value) in &mut pairs {
+            if matches!(
+                key.as_str(),
+                "sslrootcert"
+                    | "ssl-root-cert"
+                    | "sslca"
+                    | "ssl-ca"
+                    | "sslcert"
+                    | "ssl-cert"
+                    | "sslkey"
+                    | "ssl-key"
+                    | "socket"
+            ) || (key == "host" && value.starts_with('/'))
+            {
+                *value = files
+                    .resolve(value)
+                    .map_err(StepError::Params)?
+                    .to_string_lossy()
+                    .into_owned();
+                changed = true;
+            }
+        }
+        if changed {
+            parsed.query_pairs_mut().clear().extend_pairs(pairs);
+            return Ok(parsed.into());
+        }
+        return Ok(url.to_owned());
     }
+    if matches!(
+        url.split('?').next(),
+        Some("sqlite::memory:" | "sqlite://:memory:")
+    ) {
+        return Ok(url.to_owned());
+    }
+    let opts = url
+        .parse::<sqlx::sqlite::SqliteConnectOptions>()
+        .map_err(|e| StepError::Params(e.to_string()))?;
+    let path = files
+        .resolve(&opts.get_filename().to_string_lossy())
+        .map_err(StepError::Params)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        files
+            .check(Path::new(&sidecar))
+            .map_err(StepError::Params)?;
+    }
+    let name = path
+        .to_str()
+        .ok_or_else(|| StepError::Params("Invalid SQLite path".into()))?;
+    let encoded = percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC);
+    let query = url.find('?').map(|i| &url[i..]).unwrap_or("");
+    Ok(format!("sqlite://{encoded}{query}"))
 }
 
 /// A boolean param, without templates.

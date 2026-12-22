@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { SettingsDialog } from './SettingsDialog';
 import { api } from './api';
 import { EMPTY_SCENARIO, Editor, type EditorReport, type PanelRequest } from './editor/Editor';
 import { ScenarioTree } from './ScenarioTree';
@@ -11,10 +12,12 @@ import { RunsPage } from './pages/RunsPage';
 import { SecretsPage } from './pages/SecretsPage';
 import { KeysPage } from './pages/KeysPage';
 import { SchedulesPage } from './pages/SchedulesPage';
+import { HelpPage, type HelpTarget } from './pages/HelpPage';
 import type { AppInfo, FileRoot, Scenario, ScenarioSummary, StepType, TabState, UiState } from './types';
 import { Resizer } from './Resizer';
+import { Brand } from './Logo';
 
-type Page = 'scenario' | 'runs' | 'profiles' | 'secrets' | 'schedules' | 'keys';
+type Page = 'scenario' | 'runs' | 'profiles' | 'secrets' | 'schedules' | 'keys' | 'help';
 
 const PAGE_LABEL: Record<string, string> = { keys: 'API keys' };
 
@@ -47,6 +50,7 @@ export function App() {
   const [active, setActive] = useState<string | null>(null);
   const [restored, setRestored] = useState(false);
   const [info, setInfo] = useState<AppInfo | null>(null);
+  const [showSettings, setShowSettings] = useState(false);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [dropping, setDropping] = useState(false);
   const [treeMode, setTreeMode] = useState<'scenarios' | 'files'>(() => (localStorage.getItem('weave-tree-mode') === 'files' ? 'files' : 'scenarios'));
@@ -55,6 +59,7 @@ export function App() {
     setTreeMode(m);
   };
   const [notice, setNotice] = useState('');
+  const [helpTarget, setHelpTarget] = useState<HelpTarget | null>(null);
   const [offline, setOffline] = useState('');
 
   // Latest editor state per tab, kept out of React state so typing does not re-render the app.
@@ -284,6 +289,23 @@ export function App() {
     (window as unknown as { __weaveRequestClose?: () => void }).__weaveRequestClose = requestClose;
   }, [requestClose]);
 
+  // Help: the sidebar button, F1, and the desktop app's Help menu.
+  useEffect(() => {
+    const openHelp = (file?: string, anchor?: string) => {
+      if (file) setHelpTarget({ file, anchor });
+      setPage('help');
+    };
+    (window as unknown as { __weaveOpenHelp?: typeof openHelp }).__weaveOpenHelp = openHelp;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'F1') {
+        e.preventDefault();
+        openHelp();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
   // In a plain browser tab, fall back to the browser's own "leave page?" prompt.
   useEffect(() => {
     const onUnload = (e: BeforeUnloadEvent) => {
@@ -490,7 +512,7 @@ export function App() {
     >
       <Resizer side="left" />
       <nav className="sidebar">
-        <div className="brand">Weave</div>
+        <Brand />
         <button className="new" onClick={newScenario}>
           + New scenario
         </button>
@@ -525,11 +547,12 @@ export function App() {
           }}
         />
         <div className="engine-nav">
-          {(['runs', 'schedules', 'profiles', 'secrets', 'keys'] as Page[]).map((p) => (
-            <button key={p} className={`nav-item ${page === p ? 'on' : ''}`} onClick={() => setPage(p)}>
+          {(['runs', 'schedules', 'profiles', 'secrets', 'keys', 'help'] as Page[]).map((p) => (
+            <button key={p} className={`nav-item ${page === p ? 'on' : ''}`} onClick={() => setPage(p)} title={p === 'help' ? 'The how-to guide, with search (F1)' : undefined}>
               {PAGE_LABEL[p] ?? p[0].toUpperCase() + p.slice(1)}
             </button>
           ))}
+          <button className="nav-item" onClick={() => setShowSettings(true)}>Settings</button>
         </div>
         {treeMode === 'files' ? (
           <FileTree
@@ -653,12 +676,14 @@ export function App() {
         {page === 'secrets' && <SecretsPage />}
         {page === 'keys' && <KeysPage />}
         {page === 'schedules' && <SchedulesPage scenarios={scenarios} />}
+        {page === 'help' && <HelpPage target={helpTarget} />}
       </div>
       {dropping && (
         <div className="drop-overlay">
           <div>Drop a .json scenario to open it, or a folder to import it</div>
         </div>
       )}
+      {showSettings && <SettingsDialog onClose={() => setShowSettings(false)} />}
       {dialog && (
         <Modal title={dialog.title} buttons={dialog.buttons}>
           {dialog.body}

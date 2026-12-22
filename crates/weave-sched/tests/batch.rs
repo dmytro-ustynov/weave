@@ -27,6 +27,14 @@ struct FakeDriver {
 impl Launcher for Fake {
     type Driver = FakeDriver;
     async fn launch(&self, opts: LaunchOptions) -> Result<FakeDriver> {
+        if let Some(user_data) = &opts.user_data_dir {
+            let path = user_data.parent().unwrap().join(".lock");
+            let lock: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(lock["holder"], "run");
+            assert_eq!(lock["id"], "batch");
+            assert_eq!(lock["scenario"], "t");
+            assert_eq!(lock["process"], "cli");
+        }
         self.launched_with.lock().unwrap().push(opts.user_data_dir);
         let now = self.open.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(now, Ordering::SeqCst);
@@ -134,6 +142,12 @@ async fn runs_in_parallel_up_to_the_limit() {
     assert_eq!(fake.open.load(Ordering::SeqCst), 0, "every browser closed");
     assert_eq!(results[7].message.as_deref(), Some("job 7"));
     assert_eq!(results[7].out_dir, tmp.path().join("job-7"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = results[7].out_dir.metadata().unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+    }
 }
 
 #[tokio::test]

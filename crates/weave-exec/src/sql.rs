@@ -19,13 +19,50 @@ enum Pool {
     Lite(sqlx::SqlitePool),
 }
 
-fn pools() -> &'static Mutex<HashMap<String, Pool>> {
-    static POOLS: OnceLock<Mutex<HashMap<String, Pool>>> = OnceLock::new();
+fn pools() -> &'static Mutex<HashMap<(String, bool), Pool>> {
+    static POOLS: OnceLock<Mutex<HashMap<(String, bool), Pool>>> = OnceLock::new();
     POOLS.get_or_init(Default::default)
 }
 
-async fn pool(url: &str) -> Result<Pool, String> {
-    if let Some(p) = pools().lock().expect("sql pools").get(url) {
+// Relative SQLite paths expand to a unique URL for each job. Bound idle
+// references without evicting in-memory databases or closing active handles.
+const DISK_POOL_LIMIT: usize = 32;
+type DiskPools = hashlink::LinkedHashMap<(String, bool), sqlx::SqlitePool>;
+
+fn disk_pools() -> &'static Mutex<DiskPools> {
+    static DISK: OnceLock<Mutex<DiskPools>> = OnceLock::new();
+    DISK.get_or_init(Default::default)
+}
+
+// These operations can open additional files outside the checked database.
+// SQLite also uses ATTACH internally for VACUUM INTO.
+extern "C" fn authorize(
+    _: *mut std::ffi::c_void,
+    action: i32,
+    arg: *const std::ffi::c_char,
+    _: *const std::ffi::c_char,
+    _: *const std::ffi::c_char,
+    _: *const std::ffi::c_char,
+) -> i32 {
+    use libsqlite3_sys::*;
+    if action == SQLITE_ATTACH {
+        return SQLITE_DENY;
+    }
+    if action == SQLITE_PRAGMA && !arg.is_null() {
+        // SAFETY: SQLite provides the pragma name for the duration of this callback.
+        let name = unsafe { std::ffi::CStr::from_ptr(arg) }.to_bytes();
+        if name.eq_ignore_ascii_case(b"temp_store_directory")
+            || name.eq_ignore_ascii_case(b"data_store_directory")
+        {
+            return SQLITE_DENY;
+        }
+    }
+    SQLITE_OK
+}
+
+async fn pool(url: &str, allow_host_files: bool) -> Result<Pool, String> {
+    let key = (url.to_owned(), allow_host_files);
+    if let Some(p) = pools().lock().expect("sql pools").get(&key) {
         return Ok(p.clone());
     }
     let scheme = url.split(':').next().unwrap_or("");
@@ -45,9 +82,59 @@ async fn pool(url: &str) -> Result<Pool, String> {
         "sqlite" => {
             let o = sqlx::sqlite::SqliteConnectOptions::from_str(url)
                 .map_err(err)?
-                .create_if_missing(true)
                 .busy_timeout(Duration::from_secs(30));
-            Pool::Lite(opts!().connect_with(o).await.map_err(err)?)
+            // Reserve disk databases with private permissions before SQLite
+            // opens them. Memory and read-only connections must not create files.
+            let (name, query) = url.split_once('?').unwrap_or((url, ""));
+            let memory = matches!(name, "sqlite::memory:" | "sqlite://:memory:");
+            let mode = reqwest::Url::parse(&format!("sqlite://db?{query}"))
+                .map_err(err)?
+                .query_pairs()
+                .find(|(key, _)| key == "mode")
+                .map(|(_, value)| value.into_owned());
+            let in_memory = memory || mode.as_deref() == Some("memory");
+            if !in_memory && let Some(p) = disk_pools().lock().expect("disk pools").to_back(&key) {
+                return Ok(Pool::Lite(p.clone()));
+            }
+            let o = if in_memory {
+                o.create_if_missing(true)
+            } else {
+                if mode.as_deref() != Some("ro") {
+                    weave_schema::private_fs::ensure_file(o.get_filename()).map_err(err)?;
+                }
+                o.create_if_missing(false)
+            };
+            let mut options = opts!();
+            if !allow_host_files {
+                options = options.after_connect(|conn: &mut sqlx::SqliteConnection, _| {
+                    Box::pin(async move {
+                        let mut handle = conn.lock_handle().await?;
+                        // SAFETY: the locked connection owns this handle. The static callback
+                        // keeps no state or references to the connection.
+                        let rc = unsafe {
+                            libsqlite3_sys::sqlite3_set_authorizer(
+                                handle.as_raw_handle().as_ptr(),
+                                Some(authorize),
+                                std::ptr::null_mut(),
+                            )
+                        };
+                        if rc != libsqlite3_sys::SQLITE_OK {
+                            return Err(sqlx::Error::Protocol("Cannot sandbox SQLite".into()));
+                        }
+                        Ok(())
+                    })
+                });
+            }
+            let db = options.connect_with(o).await.map_err(err)?;
+            if !in_memory {
+                let mut cache = disk_pools().lock().expect("disk pools");
+                let db = cache.entry(key).or_insert(db).clone();
+                if cache.len() > DISK_POOL_LIMIT {
+                    cache.pop_front();
+                }
+                return Ok(Pool::Lite(db));
+            }
+            Pool::Lite(db)
         }
         other => {
             return Err(format!(
@@ -55,10 +142,7 @@ async fn pool(url: &str) -> Result<Pool, String> {
             ));
         }
     };
-    pools()
-        .lock()
-        .expect("sql pools")
-        .insert(url.to_owned(), pool.clone());
+    pools().lock().expect("sql pools").insert(key, pool.clone());
     Ok(pool)
 }
 
@@ -184,8 +268,18 @@ fn lite_row(row: &sqlx::sqlite::SqliteRow) -> Value {
 
 /// Run one statement. `params` fill `$1, $2` (PostgreSQL) or `?`
 /// (MySQL, SQLite) in order.
+#[cfg(test)]
 pub async fn run(url: &str, query: &str, params: Vec<Value>) -> Result<Value, String> {
-    let pool = pool(url).await?;
+    run_with_policy(url, query, params, false).await
+}
+
+pub async fn run_with_policy(
+    url: &str,
+    query: &str,
+    params: Vec<Value>,
+    allow_host_files: bool,
+) -> Result<Value, String> {
+    let pool = pool(url, allow_host_files).await?;
     let rows = returns_rows(query);
     Ok(match pool {
         Pool::Pg(p) => {
@@ -224,6 +318,34 @@ pub async fn run(url: &str, query: &str, params: Vec<Value>) -> Result<Value, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn job_databases_have_bounded_pool_lifetime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let url = |i| format!("sqlite://{}/{i}.db", tmp.path().display());
+        for i in 0..=DISK_POOL_LIMIT {
+            run(&url(i), "CREATE TABLE t (id INTEGER)", vec![])
+                .await
+                .unwrap();
+        }
+        {
+            let cache = disk_pools().lock().unwrap();
+            assert!(cache.len() <= DISK_POOL_LIMIT);
+            assert!(!cache.contains_key(&(url(0), false)));
+        }
+        run(&url(0), "SELECT * FROM t", vec![]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_denies_secondary_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("other.db");
+        for stmt in ["ATTACH DATABASE ? AS other", "VACUUM INTO ?"] {
+            let result = run("sqlite::memory:", stmt, vec![json!(target)]).await;
+            assert!(result.is_err(), "{stmt}");
+            assert!(!target.exists());
+        }
+    }
 
     #[tokio::test]
     async fn sqlite_round_trip() {

@@ -37,15 +37,21 @@ pub fn with_globals<T>(f: impl FnOnce(&mut HashMap<String, Value>) -> T) -> T {
 }
 
 /// Write `content` to `path` through a temporary file in the same folder.
-pub(crate) async fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+pub async fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        tokio::fs::create_dir_all(dir).await?;
+        weave_schema::private_fs::create_dir_all(dir)?;
     }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".weave-tmp-{}", std::process::id()));
-    let tmp = PathBuf::from(tmp);
-    tokio::fs::write(&tmp, content).await?;
-    tokio::fs::rename(&tmp, path).await
+    let tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    let (file, tmp) = tmp.into_parts();
+    let mut file = tokio::fs::File::from_std(file);
+    use tokio::io::AsyncWriteExt;
+    file.write_all(content).await?;
+    file.flush().await?;
+    #[cfg(unix)]
+    file.set_permissions(weave_schema::private_fs::replacement_permissions(path)?)
+        .await?;
+    drop(file);
+    tmp.persist(path).map_err(|e| e.error)
 }
 
 /// File content, or empty text when the file does not exist yet.

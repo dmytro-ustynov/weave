@@ -24,9 +24,9 @@ fn home_dir() -> PathBuf {
 fn start_engine(rt: &tokio::runtime::Runtime) -> std::io::Result<(SocketAddr, App)> {
     let home = home_dir();
     for sub in ["scenarios", "profiles", "out"] {
-        std::fs::create_dir_all(home.join(sub))?;
+        weave_schema::private_fs::create_dir_all(home.join(sub))?;
     }
-    let app = App::new(AppConfig {
+    let app = App::new_desktop(AppConfig {
         scenarios_dir: home.join("scenarios"),
         profiles_dir: home.join("profiles"),
         out_dir: home.join("out"),
@@ -41,6 +41,8 @@ fn start_engine(rt: &tokio::runtime::Runtime) -> std::io::Result<(SocketAddr, Ap
         max_browsers: std::env::var("WEAVE_MAX_BROWSERS")
             .ok()
             .and_then(|v| v.parse().ok()),
+        settings_path: weave_server::settings::path(),
+        allow_host_files: std::env::var("WEAVE_ALLOW_HOST_FILES").is_ok_and(|v| v == "1"),
         allow_exec: std::env::var("WEAVE_ALLOW_EXEC").is_ok_and(|v| v == "1")
             || home.join("allow-exec").exists(),
         // The desktop app shows browsers by default so you can watch runs.
@@ -63,6 +65,35 @@ fn start_engine(rt: &tokio::runtime::Runtime) -> std::io::Result<(SocketAddr, Ap
     });
     tracing::info!("engine on http://{addr} (data in {})", home.display());
     Ok((addr, app))
+}
+
+/// Id of the Help menu's "Weave Guide" item.
+const GUIDE_MENU_ID: &str = "weave-guide";
+
+/// The standard macOS menu, with the guide in its Help menu. Other systems
+/// have no menu bar; there the sidebar's Help button and F1 open the guide.
+#[cfg(target_os = "macos")]
+fn app_menu(handle: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{HELP_SUBMENU_ID, Menu, MenuItem, MenuItemKind};
+    let menu = Menu::default(handle)?;
+    if let Some(MenuItemKind::Submenu(help)) = menu.get(HELP_SUBMENU_ID) {
+        help.append(&MenuItem::with_id(
+            handle,
+            GUIDE_MENU_ID,
+            "Weave Guide",
+            true,
+            Some("CmdOrCtrl+?"),
+        )?)?;
+    }
+    Ok(menu)
+}
+
+/// Show the how-to guide in the main window.
+fn open_guide(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_focus();
+        let _ = w.eval("window.__weaveOpenHelp && window.__weaveOpenHelp()");
+    }
 }
 
 /// Run the editor's close check in the main window.
@@ -90,7 +121,15 @@ fn main() {
 
     let setup_engine = engine.clone();
     let window_engine = engine.clone();
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(app_menu);
+    builder
+        .on_menu_event(|app, event| {
+            if event.id() == GUIDE_MENU_ID {
+                open_guide(app);
+            }
+        })
         .setup(move |app| {
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
                 .title("Weave")

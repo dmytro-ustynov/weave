@@ -21,7 +21,8 @@ async fn local_form_in_chrome() {
             .unwrap()
             .display()
     );
-    let out = std::env::temp_dir().join("weave-e2e");
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("out");
 
     let mut driver = ChromeDriver::launch(LaunchOptions {
         headless: true,
@@ -35,12 +36,19 @@ async fn local_form_in_chrome() {
         BTreeMap::from([("url".into(), json!(url))]),
     );
     runner.out_dir = out.clone();
+    runner.env.scenario_dir = Some(root);
     let report = runner.run().await;
     driver.close().await.unwrap();
 
     assert_eq!(report.status, RunStatus::Ok, "{report:#?}");
     assert_eq!(report.variables["title"], json!("Weave test form"));
     for f in ["form.png", "form.mhtml", "form.pdf"] {
-        assert!(out.join(f).metadata().unwrap().len() > 0, "{f} missing");
+        let meta = out.join(f).metadata().unwrap();
+        assert!(meta.len() > 0, "{f} missing");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{f}");
+        }
     }
 }

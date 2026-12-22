@@ -79,3 +79,12 @@ fn schema_generates() {
     assert!(weave_schema::scenario_json_schema().contains("formatVersion"));
     assert!(weave_schema::profile_json_schema().contains("fingerprint"));
 }
+
+#[test]
+fn published_profile_schema_matches_runtime() {
+    let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+    assert_eq!(
+        parse(include_str!("../../../schema/profile.schema.json")),
+        parse(&weave_schema::profile_json_schema())
+    );
+}

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use weave_browser::{BrowserDriver, ChromeDriver, LaunchOptions, Target};
 use weave_exec::{Next, RunStatus, Runner, StepEvent};
-use weave_profiles::{ProfileLock, ProfileStore};
+use weave_profiles::{Holder, LockContext, Process, ProfileLock, ProfileStore};
 use weave_sched::{
     BatchOptions, BatchSummary, ChromeLauncher, Job, JobResult, ResourceLimits, TaskControl,
     TaskPlan, TaskStats, run_task,
@@ -61,6 +61,8 @@ pub struct AppConfig {
     pub schedules_dir: PathBuf,
     /// Let scenarios run programs with `ext.exec`.
     pub allow_exec: bool,
+    pub allow_host_files: bool,
+    pub settings_path: Option<PathBuf>,
     /// Pinned browser builds; default `browsers` next to the profiles folder.
     pub browsers_dir: Option<PathBuf>,
     /// Where the editor keeps open tabs and unsaved drafts.
@@ -248,6 +250,8 @@ pub struct BrowsersView {
 #[derive(Clone)]
 pub struct App {
     inner: Arc<Inner>,
+    // Per handle, so HTTP, MCP and the scheduler can share the same engine.
+    pub(crate) lock_context: LockContext,
 }
 
 struct Inner {
@@ -410,13 +414,14 @@ pub struct LiveSession {
     driver: Option<ChromeDriver>,
     vars: BTreeMap<String, Value>,
     out_dir: PathBuf,
-    _lock: Option<ProfileLock>,
+    profile_lock: Option<ProfileLock>,
+    login: Option<String>,
     /// Set when the session is a step debugger for a scenario.
     debug: Option<DebugState>,
 }
 
 struct DebugState {
-    label: String,
+    name: Option<String>,
     scenario: Scenario,
     inputs: BTreeMap<String, Value>,
     /// Next step to run; `None` once finished.
@@ -432,6 +437,7 @@ struct DebugState {
 #[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DebugRequest {
+    /// Saved scenario name. With scenarioJson, use its folder for the edited graph.
     #[serde(default)]
     pub scenario: Option<String>,
     #[serde(default)]
@@ -543,7 +549,7 @@ fn collect_scenarios(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<(Stri
     };
     for entry in entries.flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
-        if file.starts_with('.') {
+        if file.starts_with('.') || entry.path().is_symlink() {
             continue;
         }
         let path = entry.path();
@@ -566,12 +572,25 @@ fn errors_of(s: &Scenario) -> Vec<Issue> {
 }
 
 impl App {
+    pub fn new_desktop(cfg: AppConfig) -> Self {
+        let mut app = Self::new(cfg);
+        app.lock_context = LockContext {
+            process: Process::Desktop,
+            client: "desktop",
+        };
+        app
+    }
+
     pub fn new(cfg: AppConfig) -> Self {
         let store = cfg.profile_store();
         let budget = Arc::new(crate::tasks::Budget::new(cfg.max_browsers));
         let history = crate::tasks::History::new(cfg.out_dir.join(".weave").join("history.db"));
         let keys = Arc::new(crate::auth::KeyStore::new(cfg.api_keys_path.clone()));
         Self {
+            lock_context: LockContext {
+                process: Process::Server,
+                client: "REST",
+            },
             inner: Arc::new(Inner {
                 keys,
                 cfg,
@@ -602,9 +621,12 @@ impl App {
         let dir = &self.inner.cfg.scenarios_dir;
         weave_exec::RunEnv {
             scenarios_dir: Some(dir.clone()),
-            scenario_dir: scenario
-                .and_then(|n| dir.join(n).parent().map(PathBuf::from))
-                .or_else(|| Some(dir.clone())),
+            scenario_dir: scenario.and_then(|n| dir.join(n).parent().map(PathBuf::from)),
+            data_dir: self.inner.cfg.data_dir.clone(),
+            allowed_folders: crate::settings::Settings::grants(
+                self.inner.cfg.settings_path.as_deref(),
+            ),
+            allow_host_files: self.inner.cfg.allow_host_files,
             allow_exec: self.inner.cfg.allow_exec,
         }
     }
@@ -628,11 +650,10 @@ impl App {
 
     fn scenario_path(&self, name: &str) -> Result<PathBuf> {
         check_scenario_name(name)?;
-        Ok(self
-            .inner
-            .cfg
-            .scenarios_dir
-            .join(format!("{name}{SCENARIO_EXT}")))
+        let root = &self.inner.cfg.scenarios_dir;
+        let path = root.join(format!("{name}{SCENARIO_EXT}"));
+        weave_exec::files::within(root, &path).map_err(AppError::BadRequest)?;
+        Ok(path)
     }
 
     // ---- scenarios -------------------------------------------------------
@@ -672,9 +693,9 @@ impl App {
         }
         let path = self.scenario_path(name)?;
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            weave_schema::private_fs::create_dir_all(dir)?;
         }
-        std::fs::write(&path, scenario.to_json() + "\n")?;
+        weave_schema::private_fs::write(&path, scenario.to_json() + "\n")?;
         Ok(issues)
     }
 
@@ -698,12 +719,112 @@ impl App {
         Ok(self.inner.store.list()?)
     }
 
+    pub async fn clean_profile(
+        &self,
+        id: &str,
+        spec: weave_schema::profile::CleanSpec,
+        grant: &crate::auth::Grant,
+    ) -> Result<weave_profiles::CleanReport> {
+        use crate::auth::Scope;
+        use weave_schema::profile::CleanCategory::{Cache, History};
+        let standard = |c: &_| matches!(c, Cache | History);
+        if spec.categories.iter().any(standard) && !grant.allows(Scope::Write) {
+            return Err(weave_profiles::ProfileError::WriteDenied.into());
+        }
+        if (spec.override_keep_sites || spec.categories.iter().any(|c| !standard(c)))
+            && !grant.allows(Scope::ProfileAdmin)
+        {
+            return Err(weave_profiles::ProfileError::CleanDenied.into());
+        }
+        let secrets = self.secrets()?;
+        Ok(self
+            .inner
+            .store
+            .clean(id, spec, self.lock_context, secrets)
+            .await?)
+    }
+
+    pub async fn inspect_profile(&self, id: &str) -> Result<weave_profiles::ProfileReport> {
+        Ok(self.inner.store.inspect(id, self.lock_context).await?)
+    }
+
     pub fn get_profile(&self, id: &str) -> Result<Profile> {
         Ok(self.inner.store.load(id)?)
     }
 
     pub fn create_profile(&self, profile: Profile) -> Result<Profile> {
         Ok(self.inner.store.create(&profile)?)
+    }
+
+    pub(crate) fn create_profile_for(
+        &self,
+        profile: &Profile,
+        grant: &crate::auth::Grant,
+    ) -> Result<Profile> {
+        Ok(self
+            .inner
+            .store
+            .create_with_access(profile, grant.allows(crate::auth::Scope::ProfileAdmin))?)
+    }
+
+    pub(crate) fn edit_profile_for(
+        &self,
+        id: &str,
+        patch: Value,
+        grant: &crate::auth::Grant,
+        mut options: weave_profiles::EditOptions,
+    ) -> Result<Value> {
+        use crate::auth::Scope;
+        options.profile_admin = grant.allows(Scope::ProfileAdmin);
+        let write = grant.allows(Scope::Write);
+        if !write {
+            // A standalone profileAdmin grant is limited to the three protected
+            // settings. In particular it may not reset an entire afterRun block.
+            let protected_only = patch.as_object().is_some_and(|p| p.len() == 1)
+                && patch
+                    .get("data")
+                    .and_then(Value::as_object)
+                    .is_some_and(|data| {
+                        !data.is_empty()
+                            && data.iter().all(|(key, value)| match key.as_str() {
+                                "keepSites" => true,
+                                "afterRun" => value.as_object().is_some_and(|rules| {
+                                    rules
+                                        .keys()
+                                        .all(|k| matches!(k.as_str(), "cookies" | "storage"))
+                                }),
+                                _ => false,
+                            })
+                    });
+            if !options.profile_admin || !protected_only {
+                return Err(weave_profiles::ProfileError::WriteDenied.into());
+            }
+        }
+        let saved = self.update_profile(id, patch, options)?;
+        if write || grant.allows(Scope::Read) {
+            Ok(serde_json::json!(saved))
+        } else {
+            Ok(serde_json::json!({"id": id, "data": saved.data}))
+        }
+    }
+
+    pub fn update_profile(
+        &self,
+        id: &str,
+        patch: Value,
+        options: weave_profiles::EditOptions,
+    ) -> Result<Profile> {
+        Ok(self
+            .inner
+            .store
+            .update(id, patch, self.lock_context, options)?)
+    }
+
+    pub fn set_site_isolation(&self, id: &str, enabled: bool) -> Result<Profile> {
+        Ok(self
+            .inner
+            .store
+            .set_site_isolation(id, enabled, self.lock_context)?)
     }
 
     pub fn fingerprint_presets(&self) -> Vec<weave_schema::FingerprintPreset> {
@@ -756,7 +877,7 @@ impl App {
         }
         let target = self.resolve_file(root, rel.unwrap_or(""))?;
         if !target.exists() {
-            std::fs::create_dir_all(&target)?;
+            weave_schema::private_fs::create_dir_all(&target)?;
         }
         let mut cmd = if cfg!(target_os = "macos") {
             let mut c = std::process::Command::new("open");
@@ -806,10 +927,18 @@ impl App {
             .as_ref()
             .ok_or_else(|| AppError::BadRequest("no place to keep editor state".into()))?;
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            weave_schema::private_fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(state).expect("serialises"))?;
+        weave_schema::private_fs::write(
+            &tmp,
+            serde_json::to_vec_pretty(state).expect("serialises"),
+        )?;
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &tmp,
+            weave_schema::private_fs::replacement_permissions(path)?,
+        )?;
         std::fs::rename(&tmp, path)?;
         Ok(())
     }
@@ -825,14 +954,14 @@ impl App {
                 SCENARIO_FILE_EXTS.join(", ")
             )));
         }
-        let path = self.inner.cfg.scenarios_dir.join(rel);
+        let path = self.resolve_file(FileRoot::Scenarios, rel)?;
         if path.exists() && !overwrite {
             return Err(AppError::Conflict(format!("{rel} already exists")));
         }
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            weave_schema::private_fs::create_dir_all(dir)?;
         }
-        std::fs::write(&path, bytes)?;
+        weave_schema::private_fs::write(&path, bytes)?;
         Ok(path)
     }
 
@@ -861,9 +990,9 @@ impl App {
                 let found = if file.contains("{{") || file.starts_with('/') || file.contains("..") {
                     None
                 } else {
-                    [own_dir.join(file), root.join(file)]
-                        .into_iter()
-                        .find(|p| p.is_file())
+                    let path = own_dir.join(file);
+                    (weave_exec::files::within(&own_dir, &path).is_ok() && path.is_file())
+                        .then_some(path)
                 };
                 let path = found.as_ref().and_then(|p| {
                     p.strip_prefix(root)
@@ -913,10 +1042,11 @@ impl App {
             })
             .collect();
 
+        let env = self.run_env_for(Some(name));
         let outputs = scenario
             .outputs
             .iter()
-            .map(|t| self.output_info(&scenario, t))
+            .map(|t| self.output_info(&scenario, t, &env))
             .collect();
 
         // Other files in the scenario's own folder.
@@ -999,7 +1129,12 @@ impl App {
         })
     }
 
-    fn output_info(&self, scenario: &Scenario, template: &str) -> OutputInfo {
+    fn output_info(
+        &self,
+        scenario: &Scenario,
+        template: &str,
+        env: &weave_exec::RunEnv,
+    ) -> OutputInfo {
         let mut info = OutputInfo {
             template: template.to_owned(),
             path: None,
@@ -1035,6 +1170,13 @@ impl App {
             return info;
         }
         info.path = Some(path.to_string_lossy().into_owned());
+        let path = match env.resolve_file(&self.inner.cfg.out_dir, &rendered) {
+            Ok(path) => path,
+            Err(e) => {
+                info.note = Some(e);
+                return info;
+            }
+        };
         for root in [FileRoot::Data, FileRoot::Scenarios, FileRoot::Out] {
             let Ok(base) = self.root_dir(root) else {
                 continue;
@@ -1104,13 +1246,7 @@ impl App {
                 path.push(part);
             }
         }
-        if let (Ok(real), Ok(real_base)) = (path.canonicalize(), base.canonicalize())
-            && !real.starts_with(&real_base)
-        {
-            return Err(AppError::BadRequest(format!(
-                "'{rel}' is outside the folder"
-            )));
-        }
+        weave_exec::files::within(&base, &path).map_err(AppError::BadRequest)?;
         Ok(path)
     }
 
@@ -1197,9 +1333,9 @@ impl App {
                     return Err(AppError::Conflict(format!("{rel} already exists")));
                 }
                 if let Some(dir) = path.parent() {
-                    std::fs::create_dir_all(dir)?;
+                    weave_schema::private_fs::create_dir_all(dir)?;
                 }
-                std::fs::write(&path, bytes)?;
+                weave_schema::private_fs::write(&path, bytes)?;
                 Ok(path)
             }
         }
@@ -1346,11 +1482,10 @@ impl App {
 
     fn schedule_path(&self, name: &str) -> Result<PathBuf> {
         check_name(name)?;
-        Ok(self
-            .inner
-            .cfg
-            .schedules_dir
-            .join(format!("{name}{SCHEDULE_EXT}")))
+        let root = &self.inner.cfg.schedules_dir;
+        let path = root.join(format!("{name}{SCHEDULE_EXT}"));
+        weave_exec::files::within(root, &path).map_err(AppError::BadRequest)?;
+        Ok(path)
     }
 
     /// Every schedule file with its live state, sorted by name.
@@ -1403,9 +1538,9 @@ impl App {
             self.get_scenario(sc)?;
         }
         let path = self.schedule_path(name)?;
-        std::fs::create_dir_all(&self.inner.cfg.schedules_dir)?;
+        weave_schema::private_fs::create_dir_all(&self.inner.cfg.schedules_dir)?;
         let text = serde_json::to_string_pretty(&s).expect("serialises");
-        std::fs::write(path, text + "\n")?;
+        weave_schema::private_fs::write(path, text + "\n")?;
         // Plan afresh with the new timing.
         self.inner.schedule_states.lock().unwrap().remove(name);
         Ok(s.preview(3)
@@ -1430,8 +1565,14 @@ impl App {
         let s = self.get_schedule(name)?;
         let mut req = s.run.clone();
         if let Some(csv) = &s.jobs_csv {
-            req.jobs =
-                crate::schedule::read_csv(&resolve(&self.inner.cfg.schedules_dir, Path::new(csv)))?;
+            if let Some(name) = &req.scenario {
+                self.scenario_path(name)?;
+            }
+            let env = self.run_env_for(req.scenario.as_deref());
+            let path = env
+                .resolve_file(&self.inner.cfg.schedules_dir, csv)
+                .map_err(AppError::BadRequest)?;
+            req.jobs = crate::schedule::read_csv(&path)?;
         }
         let res = self.start_run_from(req, Some(name.to_owned()));
         self.set_schedule_state(name, |st| match &res {
@@ -1520,6 +1661,7 @@ impl App {
 
         let id = self.new_id("run");
         let out_dir = self.inner.cfg.out_dir.join(&id);
+        weave_schema::private_fs::create_dir_all(&out_dir)?;
         let threads = req.concurrency.unwrap_or(4).max(1);
         let limits = ResourceLimits {
             min_free_mem_mb: req.min_free_mem_mb,
@@ -1536,6 +1678,7 @@ impl App {
             }
         });
         let opts = BatchOptions {
+            lock_context: self.lock_context,
             concurrency: threads,
             out_root: out_dir.clone(),
             profiles,
@@ -1634,8 +1777,7 @@ impl App {
                     summary: rec.summary.clone(),
                     schedule: rec.schedule.clone(),
                 };
-                let _ = std::fs::create_dir_all(&rec.out_dir);
-                let _ = std::fs::write(
+                let _ = weave_schema::private_fs::write(
                     rec.out_dir.join("run.json"),
                     serde_json::to_vec_pretty(&brief).expect("serialises"),
                 );
@@ -1870,11 +2012,61 @@ impl App {
 
     // ---- live sessions ---------------------------------------------------
 
+    pub async fn open_profile_for_login(&self, id: String) -> Result<Value> {
+        self.open_browser(
+            SessionRequest {
+                profile: Some(id),
+                headed: true,
+                url: None,
+            },
+            Holder::Login,
+            None,
+        )
+        .await
+    }
+
+    pub fn sign_in_results(&self, id: &str) -> Result<weave_profiles::CheckResults> {
+        Ok(self.inner.store.sign_in_results(id)?)
+    }
+
+    pub async fn check_profile_signin(
+        &self,
+        id: &str,
+        name: Option<&str>,
+    ) -> Result<weave_profiles::CheckResults> {
+        let lock = self.inner.store.lock_for(
+            id,
+            self.lock_context,
+            Holder::Check,
+            &self.new_id("check"),
+            None,
+        )?;
+        let secrets = self.secrets()?;
+        Ok(self
+            .inner
+            .store
+            .check_sign_in(id, name, &secrets, &lock)
+            .await?)
+    }
+
     pub async fn open_session(&self, req: SessionRequest) -> Result<Value> {
+        self.open_browser(req, Holder::Session, None).await
+    }
+
+    async fn open_browser(
+        &self,
+        req: SessionRequest,
+        holder: Holder,
+        scenario: Option<&str>,
+    ) -> Result<Value> {
+        let id = self.new_id("session");
         let (mut launch, lock) = match &req.profile {
             Some(pid) => {
+                let lock =
+                    self.inner
+                        .store
+                        .lock_for(pid, self.lock_context, holder, &id, scenario)?;
                 let p = self.inner.store.load(pid)?;
-                let lock = self.inner.store.lock(pid)?;
                 (self.inner.store.launch_options(&p)?, Some(lock))
             }
             None => (self.inner.cfg.default_launch.clone(), None),
@@ -1884,16 +2076,22 @@ impl App {
         }
         let secrets = self.secrets()?;
         weave_profiles::apply_secrets(&mut launch, &secrets)?;
+        let out_dir = self.inner.cfg.out_dir.join(&id);
+        weave_schema::private_fs::create_dir_all(&out_dir)?;
         let driver = ChromeDriver::launch(launch)
             .await
             .map_err(|e| AppError::Internal(e.to_string()))?;
-        let id = self.new_id("session");
         let session = LiveSession {
             id: id.clone(),
             driver: Some(driver),
             vars: BTreeMap::new(),
-            out_dir: self.inner.cfg.out_dir.join(&id),
-            _lock: lock,
+            out_dir,
+            profile_lock: lock,
+            login: if matches!(holder, Holder::Login) {
+                req.profile
+            } else {
+                None
+            },
             debug: None,
         };
         let session = Arc::new(tokio::sync::Mutex::new(session));
@@ -1978,7 +2176,7 @@ impl App {
         Ok(Self::snapshot_of(driver).await)
     }
 
-    pub async fn close_session(&self, id: &str) -> Result<()> {
+    pub async fn close_session(&self, id: &str) -> Result<Option<weave_profiles::CheckResults>> {
         let session = self
             .inner
             .sessions
@@ -1990,7 +2188,16 @@ impl App {
         if let Some(d) = s.driver.take() {
             let _ = d.close().await;
         }
-        Ok(())
+        if let (Some(profile), Some(lock)) = (&s.login, &s.profile_lock) {
+            let secrets = self.secrets()?;
+            let results = self
+                .inner
+                .store
+                .check_sign_in(profile, None, &secrets, lock)
+                .await?;
+            return Ok(Some(results));
+        }
+        Ok(None)
     }
 
     // ---- recorder ----------------------------------------------------------
@@ -2107,13 +2314,16 @@ impl App {
 
     /// Open a browser paused before the scenario's first step.
     pub async fn debug_start(&self, req: DebugRequest) -> Result<DebugView> {
-        let (label, scenario) = match (&req.scenario, &req.scenario_json) {
-            (Some(name), None) => (name.clone(), self.get_scenario(name)?),
-            (None, Some(json)) => ("inline".to_owned(), self.parse_scenario(json.clone())?),
-            _ => {
-                return Err(AppError::BadRequest(
-                    "set exactly one of scenario or scenarioJson".into(),
-                ));
+        // Validate the saved scenario before granting its folder to an editor draft.
+        let saved = req
+            .scenario
+            .as_deref()
+            .map(|name| self.get_scenario(name))
+            .transpose()?;
+        let scenario = match req.scenario_json {
+            Some(json) => self.parse_scenario(json)?,
+            None => {
+                saved.ok_or_else(|| AppError::BadRequest("set scenario or scenarioJson".into()))?
             }
         };
         let errors = errors_of(&scenario);
@@ -2121,18 +2331,22 @@ impl App {
             return Err(AppError::Invalid(errors));
         }
         let opened = self
-            .open_session(SessionRequest {
-                profile: req.profile.clone(),
-                headed: req.headed.unwrap_or(true),
-                url: None,
-            })
+            .open_browser(
+                SessionRequest {
+                    profile: req.profile.clone(),
+                    headed: req.headed.unwrap_or(true),
+                    url: None,
+                },
+                Holder::Debug,
+                Some(&scenario.name),
+            )
             .await?;
         let id = opened["id"].as_str().unwrap_or_default().to_owned();
         let session = self.session(&id)?;
         let mut s = session.lock().await;
         s.vars = scenario.variables.clone();
         s.debug = Some(DebugState {
-            label,
+            name: req.scenario,
             current: Some(scenario.start.clone()),
             scenario,
             inputs: req.inputs,
@@ -2218,7 +2432,7 @@ impl App {
             .with_memory(std::mem::take(&mut d.memory));
         runner.out_dir = s.out_dir.clone();
         runner.secrets = secrets;
-        runner.env = self.run_env_for(Some(d.label.as_str()).filter(|l| *l != "inline"));
+        runner.env = self.run_env_for(d.name.as_deref());
         let max = limit.unwrap_or(weave_exec::MAX_STEPS);
         let mut ran = 0;
         while ran < max {
@@ -2251,7 +2465,7 @@ impl App {
         let d = s.debug.as_ref().expect("debug session");
         DebugView {
             id: s.id.clone(),
-            scenario: d.label.clone(),
+            scenario: d.name.clone().unwrap_or_else(|| "inline".into()),
             state: if d.current.is_some() {
                 "paused"
             } else {

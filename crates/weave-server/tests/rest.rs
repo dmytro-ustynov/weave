@@ -23,6 +23,8 @@ fn make_app(dir: &std::path::Path) -> App {
         data_dir: Some(dir.join("data")),
         max_browsers: None,
         allow_exec: false,
+        allow_host_files: false,
+        settings_path: Some(dir.join("settings.json")),
         schedules_dir: dir.join("schedules"),
         default_launch: LaunchOptions::default(),
         api_keys_path: Some(dir.join("api-keys.json")),
@@ -61,6 +63,23 @@ fn scenario() -> Value {
         "formatVersion": 1, "name": "Demo", "start": "a",
         "steps": [{ "id": "a", "type": "flow.end" }]
     })
+}
+
+#[tokio::test]
+async fn version_and_build_match_the_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = app(tmp.path());
+    for route in ["/api/v1/health", "/api/v1/app/info"] {
+        let (status, body) = call(&r, "GET", route, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(body["build"], weave_server::BUILD);
+    }
+    assert!(!weave_server::BUILD.is_empty());
+    assert_eq!(
+        weave_server::VERSION,
+        format!("{}+{}", env!("CARGO_PKG_VERSION"), weave_server::BUILD)
+    );
 }
 
 #[tokio::test]
@@ -122,6 +141,35 @@ async fn profiles_and_run_errors() {
     assert_eq!(s, StatusCode::CONFLICT);
     let (_, list) = call(&r, "GET", "/api/v1/profiles", None).await;
     assert_eq!(list[0]["id"], "p1");
+    assert_eq!(list[0]["siteIsolation"], true);
+    let (_, modes) = call(&r, "GET", "/api/v1/profile-storage", None).await;
+    assert_eq!(modes["os"], std::env::consts::OS);
+    assert_eq!(
+        list[0]["storage"]["mode"],
+        if modes["private"] == true {
+            "private"
+        } else {
+            "shareable"
+        }
+    );
+    let (s, edited) = call(
+        &r,
+        "PUT",
+        "/api/v1/profiles/p1/site-isolation",
+        Some(json!({"siteIsolation": false})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(edited["siteIsolation"], false);
+    assert_eq!(edited["storage"], list[0]["storage"]);
+    let (s, _) = call(
+        &r,
+        "PUT",
+        "/api/v1/profiles/p1/site-isolation",
+        Some(json!({"siteIsolation": true, "storage": {"mode":"shareable"}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
 
     let (s, _) = call(
         &r,
@@ -387,4 +435,329 @@ async fn files_import_and_ui_state() {
     assert_eq!(info["desktop"], false);
     let (s, _) = call(&r, "POST", "/api/v1/app/quit", None).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn settings_are_shared_and_do_not_grant_the_scenarios_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let other = make_app(tmp.path());
+    let router = app(tmp.path());
+    let out = tmp.path().join("out/session");
+    let shared = tmp.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    let check = |p: &std::path::Path| other.run_env().resolve_file(&out, p.to_str().unwrap());
+    assert!(check(&tmp.path().join("scenarios/file.js")).is_err());
+    assert!(check(&tmp.path().join("data/file.csv")).is_ok());
+    assert!(check(&shared).is_err());
+    let uri = "/api/v1/app/settings";
+    let grants = json!({"allowedFolders":[shared,shared]});
+    assert_eq!(
+        call(&router, "PUT", uri, Some(grants)).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(check(&shared).is_ok());
+    let bad = json!({"allowedFolders":["relative"]});
+    assert_eq!(
+        call(&router, "PUT", uri, Some(bad)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let (_, saved) = call(&router, "GET", uri, None).await;
+    assert_eq!(
+        saved["allowedFolders"],
+        json!([shared.canonicalize().unwrap()])
+    );
+    assert_eq!(saved["allowHostFiles"], false);
+    let empty = json!({"allowedFolders":[]});
+    assert_eq!(
+        call(&router, "PUT", uri, Some(empty)).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(check(&shared).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn new_files_cannot_escape_through_directory_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = make_app(tmp.path());
+    for folder in ["scenarios", "data"] {
+        let dir = tmp.path().join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), dir.join("link")).unwrap();
+    }
+    for root in [
+        weave_server::FileRoot::Data,
+        weave_server::FileRoot::Scenarios,
+    ] {
+        assert!(app.write_file(root, "link/new.csv", b"x", true).is_err());
+    }
+    assert!(!tmp.path().join("new.csv").exists());
+}
+
+#[tokio::test]
+async fn step_help_preserves_the_rest_list_and_reports_execution_details() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = app(tmp.path());
+    let (_, list) = call(&r, "GET", "/api/v1/steps", None).await;
+    assert_eq!(list, weave_schema::steps::catalogue_json());
+    let (status, local) = call(&r, "GET", "/api/v1/steps/ext.script", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(local["executionContext"], "weave");
+    assert_eq!(local["timeout"]["defaultMs"], 60_000);
+    assert!(local["result"].as_str().unwrap().contains("scriptResult"));
+    let (_, extract) = call(&r, "GET", "/api/v1/steps/page.extract", None).await;
+    assert_eq!(extract["parameters"]["into"]["required"], true);
+    assert_eq!(extract["parameters"]["wait"]["type"], "boolean");
+    assert_eq!(extract["timeout"]["defaultMs"], weave_exec::ELEMENT_WAIT_MS);
+    let (status, _) = call(&r, "GET", "/api/v1/steps/unknown", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn edits_require_write_and_protected_fields_require_admin() {
+    use weave_server::auth::Scope;
+    let tmp = tempfile::tempdir().unwrap();
+    let app = make_app(tmp.path());
+    let old = app
+        .create_profile(
+            serde_json::from_value(json!({"id":"test","fingerprint":{"noiseSeed":u64::MAX}}))
+                .unwrap(),
+        )
+        .unwrap();
+    let (_, writer) = app.keys().create("writer", &[Scope::Write]).unwrap();
+    let (_, admin) = app.keys().create("admin", &[Scope::Admin]).unwrap();
+    let (_, reader) = app.keys().create("reader", &[Scope::Read]).unwrap();
+    let r = weave_server::secured_router(app.clone(), None);
+    let path = "/api/v1/profiles/test";
+    for patch in [
+        json!({"siteIsolation":false}),
+        json!({"storage":null}),
+        json!({"browser":{"executable":"other"}}),
+    ] {
+        assert_eq!(
+            call_as(&r, "PATCH", path, &writer, Some(patch)).await,
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(app.get_profile("test").unwrap(), old);
+    let patch = json!({"tags":["test"],"browser":{"headless":false}});
+    assert_eq!(
+        call_as(&r, "PATCH", path, &reader, Some(patch.clone())).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call_as(&r, "PATCH", path, &writer, Some(patch)).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call_as(
+            &r,
+            "PATCH",
+            path,
+            &admin,
+            Some(json!({"siteIsolation":false}))
+        )
+        .await,
+        StatusCode::OK
+    );
+    let new = app.get_profile("test").unwrap();
+    assert_eq!(new.tags, ["test"]);
+    assert!(!new.browser.headless);
+    assert_eq!(new.site_isolation, Some(false));
+    assert_eq!(new.fingerprint, old.fingerprint);
+}
+
+#[tokio::test]
+async fn sign_in_checks_validate_targets_and_require_run() {
+    use weave_server::auth::Scope;
+    let tmp = tempfile::tempdir().unwrap();
+    let app = make_app(tmp.path());
+    let r = weave_server::secured_router(app.clone(), None);
+    let (_, reader) = app.keys().create("read", &[Scope::Read]).unwrap();
+    let (_, writer) = app.keys().create("write", &[Scope::Write]).unwrap();
+    let (_, runner) = app.keys().create("run", &[Scope::Run]).unwrap();
+    app.create_profile(serde_json::from_value(json!({"id":"sample"})).unwrap())
+        .unwrap();
+    for (url, target) in [
+        ("file:///tmp/example", json!("button")),
+        ("https://example.com", json!({})),
+        ("https://a:b@example.com", json!("button")),
+    ] {
+        assert_eq!(
+            call_as(
+                &r,
+                "PATCH",
+                "/api/v1/profiles/sample",
+                &writer,
+                Some(json!({"signInChecks":{"test":{"url":url,"target":target}}}))
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let checks = "/api/v1/profiles/sample/check-signin";
+    for key in [&reader, &writer] {
+        for path in [checks, "/api/v1/profiles/sample/signin"] {
+            assert_eq!(
+                call_as(&r, "POST", path, key, None).await,
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
+    assert_eq!(
+        call_as(&r, "GET", checks, &reader, None).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call_as(&r, "POST", checks, &runner, Some(json!({}))).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call_as(&r, "POST", checks, &runner, Some(json!({"name":"unknown"}))).await,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn retention_merges_by_category_and_enforces_both_scopes() {
+    use weave_server::auth::Scope;
+    let tmp = tempfile::tempdir().unwrap();
+    let app = make_app(tmp.path());
+    let r = weave_server::secured_router(app.clone(), None);
+    let (_, writer) = app.keys().create("writer", &[Scope::Write]).unwrap();
+    let (_, keeper) = app.keys().create("keeper", &[Scope::ProfileAdmin]).unwrap();
+    let (_, admin) = app.keys().create("admin", &[Scope::Admin]).unwrap();
+    let path = "/api/v1/profiles/sample";
+    let protected = json!({"keepSites":["Accounts.Example.org.","accounts.example.org"],"afterRun":{"cookies":"clear","storage":"clear"}});
+    let create = json!({"id":"sample","data":protected});
+    assert_eq!(
+        call_as(
+            &r,
+            "POST",
+            "/api/v1/profiles",
+            &writer,
+            Some(create.clone())
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call_as(&r, "POST", "/api/v1/profiles", &admin, Some(create)).await,
+        StatusCode::CREATED
+    );
+    let patch =
+        async |key: &str, changes: Value| call_as(&r, "PATCH", path, key, Some(changes)).await;
+    for changes in [
+        json!({"data":null}),
+        json!({"data":{"afterRun":null}}),
+        json!({"data":{"keepSites":[]}}),
+        json!({"data":{"afterRun":{"storage":"keep","cache":"clear"}}}),
+    ] {
+        assert_eq!(patch(&writer, changes).await, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(
+        patch(&keeper, json!({"data":{"afterRun":{"history":"clear"}}})).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        patch(&keeper, json!({"tags":["bad"]})).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        patch(&keeper, json!({"data":{"afterRun":{"cookies":"keep"}}})).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        patch(
+            &writer,
+            json!({"data":{"afterRun":{"cache":"clear","history":"clear"}}})
+        )
+        .await,
+        StatusCode::OK
+    );
+    let saved = json!(app.get_profile("sample").unwrap());
+    assert_eq!(
+        saved["data"],
+        json!({"keepSites":["accounts.example.org"],"afterRun":{
+        "cookies":"keep","storage":"clear","history":"clear","cache":"clear"}})
+    );
+    assert_eq!(
+        patch(&writer, json!({"data":{"afterRun":{"cache":"delete"}}})).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        patch(&admin, json!({"data":{"afterRun":{"logins":"clear"}}})).await,
+        StatusCode::BAD_REQUEST
+    );
+    for host in [
+        "",
+        "https://example.org",
+        "example.org/path",
+        "*.example.org",
+        "example.org:443",
+        "a..org",
+    ] {
+        assert_eq!(
+            patch(&keeper, json!({"data":{"keepSites":[host]}})).await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(json!(app.get_profile("sample").unwrap()), saved);
+    assert_eq!(patch(&admin, json!({"data":null})).await, StatusCode::OK);
+    assert!(
+        json!(app.get_profile("sample").unwrap())
+            .get("data")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn debugger_drafts_require_an_existing_saved_context() {
+    let tmp = tempfile::tempdir().unwrap();
+    let router = app(tmp.path());
+    for name in ["missing", "../outside"] {
+        let body = json!({"scenario":name, "scenarioJson":scenario()});
+        let (status, _) = call(&router, "POST", "/api/v1/debug", Some(body)).await;
+        assert_eq!(
+            status,
+            if name == "missing" {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            }
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Chrome"]
+async fn debugger_runs_edited_graph_with_saved_script_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = make_app(tmp.path());
+    app.put_scenario("shop/demo", scenario()).unwrap();
+    app.put_scenario_file("shop/helper.js", b"return {marker: 42}", false)
+        .unwrap();
+    let mut draft = scenario();
+    draft["steps"] = json!([
+        {"id":"a","type":"ext.script","params":{"file":"helper.js"},"next":"end"},
+        {"id":"end","type":"flow.end"}
+    ]);
+    let view = app
+        .debug_start(weave_server::app::DebugRequest {
+            scenario: Some("shop/demo".into()),
+            scenario_json: Some(draft),
+            headed: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let result = app.debug_continue(&view.id, Default::default()).await;
+    app.close_session(&view.id).await.unwrap();
+    let result = result.unwrap();
+    assert_eq!(
+        result.variables.get("marker"),
+        Some(&json!(42)),
+        "{:?}",
+        result.message
+    );
 }

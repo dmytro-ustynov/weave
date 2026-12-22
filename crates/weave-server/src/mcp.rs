@@ -7,6 +7,9 @@
 //! Over HTTP, an API key's scopes decide which tools a client sees and may
 //! call; stdio is local and may do everything.
 
+mod capabilities;
+mod docs;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,10 +18,11 @@ use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    JsonObject, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
-    PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
-    Resource, ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams,
+    GetPromptResponse, GetPromptResult, Implementation, JsonObject, ListPromptsResult,
+    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+    Prompt, PromptMessage, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
+    Resource, ResourceContents, ResourceTemplate, Role, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -33,7 +37,12 @@ use weave_schema::Profile;
 use crate::app::{App, AppError, DebugControl, DebugRequest, FileRoot, RunRequest, SessionRequest};
 use crate::auth::{Grant, Scope};
 
-const INSTRUCTIONS: &str = "Weave runs browser automation scenarios stored as JSON files. \
+const WORKFLOW: &str = "weave-workflow";
+const WORKFLOW_DESCRIPTION: &str =
+    "Explore a site, build a Weave scenario, monitor its run and verify the results.";
+
+const INSTRUCTIONS: &str = "Call get_capabilities first and trust its results over web documentation for this running instance.\n\
+Read the built-in guide at weave://docs/guide/README.md. Weave runs browser automation scenarios stored as JSON files. \
 Typical flow: call get_scenario_schema and list_step_types, explore a site live with \
 open_session + session_step (each step returns a page snapshot with CSS selectors for \
 clickable elements), then save what worked with write_scenario and execute it with \
@@ -160,7 +169,7 @@ mod out {
         obj(
             json!({
                 "stepTypes": { "type": "array", "items": { "type": "object", "properties": {
-                    "type": { "type": "string" }, "summary": { "type": "string" },
+                    "type": { "type": "string" }, "summary": { "type": "string" }, "description": { "type": "string" },
                     "params": { "type": "array", "items": any_obj() },
                     "branches": { "type": "array", "items": { "type": "string" } },
                     "terminal": { "type": "boolean" } } } },
@@ -192,6 +201,19 @@ mod out {
 
     pub fn profiles() -> Arc<JsonObject> {
         list_of("profiles", any_obj())
+    }
+
+    pub fn profile_report() -> Arc<JsonObject> {
+        obj(
+            json!({
+                "id":{"type":"string"}, "categoryBytes":any_obj(),
+                "totalBytes":{"type":"integer"}, "visits":{"type":"integer"},
+                "cookieCount":{"type":"integer"}, "savedLogins":{"type":["integer","null"]},
+                "autofill":{"type":["integer","null"]}, "sites":any_obj(),
+                "warnings":{"type":"array","items":{"type":"string"}}
+            }),
+            &["id", "categoryBytes", "totalBytes", "sites", "warnings"],
+        )
     }
 
     pub fn profile() -> Arc<JsonObject> {
@@ -242,10 +264,49 @@ mod out {
         list_of("jobs", any_obj())
     }
 
-    pub fn session() -> Arc<JsonObject> {
+    pub fn session_step() -> Arc<JsonObject> {
         obj(
-            json!({ "sessionId": { "type": "string" }, "snapshot": any_obj(), "variables": any_obj() }),
-            &[],
+            json!({
+                "ok": { "type": "boolean" },
+                "error": { "type": "string", "description": "Step failure when ok is false." },
+                "variables": any_obj(),
+                "snapshot": { "type": "object", "description": "Page after the step, or an error if capture failed." }
+            }),
+            &["ok", "variables", "snapshot"],
+        )
+    }
+
+    pub fn check_results() -> Arc<JsonObject> {
+        let mut schema = JsonObject::new();
+        schema.insert("type".into(), json!("object"));
+        schema.insert(
+            "additionalProperties".into(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "signedIn": {"type": ["boolean", "null"]},
+                    "checkedAt": {"type": "string", "format": "date-time"}
+                },
+                "required": ["signedIn", "checkedAt"]
+            }),
+        );
+        Arc::new(schema)
+    }
+
+    pub fn close_session() -> Arc<JsonObject> {
+        obj(
+            json!({"closed":{"type":"string"}, "checks": &*check_results()}),
+            &["closed"],
+        )
+    }
+
+    pub fn open_session() -> Arc<JsonObject> {
+        obj(
+            json!({
+                "id": { "type": "string", "description": "Use this value as sessionId." },
+                "step": &*session_step()
+            }),
+            &["id"],
         )
     }
 
@@ -264,12 +325,26 @@ mod out {
 /// The scope each tool needs over HTTP.
 fn tool_scope(name: &str) -> Scope {
     match name {
-        "run_scenario" | "cancel_run" | "control_run" | "run_schedule_now" | "open_session"
-        | "session_step" | "session_snapshot" | "start_recording" | "stop_recording"
-        | "test_target" | "debug_start" | "debug_step" | "debug_continue" | "debug_goto"
+        "run_scenario"
+        | "cancel_run"
+        | "control_run"
+        | "run_schedule_now"
+        | "open_session"
+        | "session_step"
+        | "session_snapshot"
+        | "start_recording"
+        | "stop_recording"
+        | "test_target"
+        | "debug_start"
+        | "debug_step"
+        | "debug_continue"
+        | "debug_goto"
+        | "open_profile_for_login"
+        | "check_profile_signin"
         | "close_session" => Scope::Run,
         "write_scenario" | "delete_scenario" | "write_schedule" | "delete_schedule"
-        | "create_profile" | "install_browser" | "remove_browser" | "write_file" => Scope::Write,
+        | "create_profile" | "update_profile" | "clean_profile" | "install_browser"
+        | "remove_browser" | "write_file" => Scope::Write,
         "set_secret" | "delete_secret" => Scope::Admin,
         _ => Scope::Read,
     }
@@ -302,6 +377,13 @@ pub struct WriteScenarioArgs {
     pub name: String,
     /// The whole scenario object, following get_scenario_schema.
     pub scenario: Value,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct StepHelpArgs {
+    /// Exact step type from list_step_types, e.g. page.evaluate.
+    #[serde(rename = "type")]
+    pub kind: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -370,7 +452,7 @@ pub struct SystemArgs {
 pub struct SessionStepArgs {
     pub session_id: String,
     /// One scenario step, e.g. {"type":"input.click","params":{"target":{"css":"#submit"}}}.
-    /// `id` is optional. Results of page.extract / page.evaluate land in variables.
+    /// `id` is optional. Use params.into to store page.extract or page.evaluate results in variables.
     pub step: Value,
 }
 
@@ -412,9 +494,34 @@ pub struct WriteScheduleArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateProfileArgs {
+    pub id: String,
+    /// Changed fields only. Browser and fingerprint merge by field. Variables replace the entire map.
+    pub patch: Value,
+    /// Sites may notice changes. A new preset replaces machine settings except locale and timezone.
+    #[serde(default)]
+    pub confirm_fingerprint: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct CreateProfileArgs {
     /// Full profile manifest: {"id": "...", "tags": [...], "fingerprint": {...}, "proxy": {"url": "..."}}.
     pub profile: Value,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CleanProfileArgs {
+    pub id: String,
+    pub spec: weave_schema::profile::CleanSpec,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SignInArgs {
+    pub id: String,
+    /// A configured check name. Omit to check all sites.
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -483,11 +590,26 @@ const MAX_READ: usize = 2 << 20;
 
 #[tool_router]
 impl WeaveMcp {
-    pub fn new(app: App) -> Self {
+    pub fn new(mut app: App) -> Self {
+        app.lock_context.client = "MCP";
         Self {
             app,
             tool_router: Self::tool_router(),
         }
+    }
+
+    #[tool(
+        description = "Call first to identify the running Weave build, schema, documentation, server mode, workspace folders, server features and your effective scopes.",
+        output_schema = rmcp::handler::server::common::schema_for_output::<capabilities::Capabilities>()
+    )]
+    async fn get_capabilities(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        ok_json(capabilities::Capabilities::new(
+            &self.app,
+            &grant_of(&context),
+        ))
     }
 
     // ---- scenarios ----
@@ -514,12 +636,23 @@ impl WeaveMcp {
     }
 
     #[tool(
+        description = "Get a step's typed parameters, execution context, result variables, timeout behavior and example. Use the exact type from list_step_types.",
+        output_schema = rmcp::handler::server::common::schema_for_output::<crate::step_help::StepHelp>()
+    )]
+    async fn get_step_help(
+        &self,
+        Parameters(args): Parameters<StepHelpArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        ok_json(try_app!(crate::step_help::lookup(&args.kind)))
+    }
+
+    #[tool(
         description = "Every step type: what it does, its params (required or not, with help) and extra branch edges.",
         output_schema = out::step_types()
     )]
     async fn list_step_types(&self) -> Result<CallToolResult, ErrorData> {
         ok_json(json!({
-            "stepTypes": weave_schema::steps::catalogue_json(),
+            "stepTypes": crate::step_help::catalogue(false),
             "targets": "Element targets: a CSS string, \"xpath=//...\", {\"text\": \"Sign in\"}, {\"role\": \"button\", \"name\": \"Save\"}, {\"label\": \"Email\"}, {\"any\": [fallbacks]}, plus \"frame\" and \"nth\". Element steps wait up to 10 s (timeoutMs) for their target.",
             "templates": "Use {{inputs.name}}, {{vars.name}} or {{name}} inside string params; built-ins: {{run.job}}, {{run.attempt}}, {{run.id}}, {{run.profile}}, {{now}}, {{today}}, {{lastError}}.",
             "conditions": "flow.if condition: `a == b`, `a != b`, `a contains 'x'`, `n > 3`, or a single name for truthiness.",
@@ -597,10 +730,10 @@ impl WeaveMcp {
     // ---- runs ----
 
     #[tool(
-        description = "Run a saved (scenario) or inline (scenarioJson) scenario in real browsers. \
-        `jobs` runs it once per entry in parallel; `profiles` or `tag` choose browser identities; \
-        untilOk keeps starting jobs until that many succeed. Waits up to waitSeconds, then returns \
-        the run record with per-job variables and errors. The weave://runs/{id}/log resource has a readable log.",
+        description = "Start a browser run with either scenario (saved name) or scenarioJson (inline). Each entry in jobs supplies inputs. \
+        Use profiles or tag for browser identities. Close sessions holding those profiles first. Set untilOk to repeat jobs until enough succeed or maxAttempts is reached. \
+        Waits up to waitSeconds (default 60, max 600). If still running, pass id as runId to get_run and run_previews to monitor it. \
+        Check results and weave://runs/{id}/log. For job files use list_files and read_file with root=out and paths relative to it, such as {id}/job-0/report.csv.",
         output_schema = out::run()
     )]
     async fn run_scenario(
@@ -613,7 +746,10 @@ impl WeaveMcp {
     }
 
     #[tool(
-        description = "Status and results of a run, also of earlier runs from the run history. waitSeconds waits for a running one to finish.",
+        description = "Look up a runId in this process or saved history. While state is `running`, check paused and stopping. Check stats and run_previews for active jobs. \
+        `finished` means execution ended, possibly with failed jobs. Check summary.failed and individual results. \
+        `cancelled` means the run was aborted and results may be incomplete. Saved history omits step events. \
+        Set waitSeconds (default 0, max 600) to wait for completion. A wait timeout leaves the run active.",
         output_schema = out::run()
     )]
     async fn get_run(
@@ -628,8 +764,9 @@ impl WeaveMcp {
     }
 
     #[tool(
-        description = "Recent runs, newest first, without per-job details: running ones with live counters \
-        (started, running, ok, failed), then finished ones from the run history.",
+        description = "List recent runs newest first, without per-job results. Includes this process's runs and finished history \
+        from the same output folder, even after a restart. Other processes' live runs are invisible. \
+        Check get_capabilities for serverMode and directories.out. Use get_run with a runId for details.",
         output_schema = out::runs()
     )]
     async fn list_runs(
@@ -644,7 +781,12 @@ impl WeaveMcp {
         )
     }
 
-    #[tool(description = "Stop a running run at once, closing its browsers.", output_schema = out::run())]
+    #[tool(
+        description = "Abort a run in this process by runId, interrupting active jobs. Returns the run record. \
+        Browser cleanup releases profile locks asynchronously. Reusing a profile immediately may briefly report a conflict. \
+        Partial files and external changes may remain. For a graceful stop, use control_run with action=stop.",
+        output_schema = out::run()
+    )]
     async fn cancel_run(
         &self,
         Parameters(a): Parameters<RunIdArg>,
@@ -722,9 +864,38 @@ impl WeaveMcp {
 
     // ---- profiles, schedules, secrets, browsers ----
 
-    #[tool(description = "List browser profiles (identity: cookies, fingerprint, proxy).", output_schema = out::profiles())]
+    #[tool(
+        description = "List saved profile manifests, including IDs, tags, fingerprints and proxy settings. \
+        A listed profile may be signed out or in use. This list omits lock status and owner. \
+        If open_session reports a conflict, check the holder in the error before retrying.",
+        output_schema = out::profiles()
+    )]
     async fn list_profiles(&self) -> Result<CallToolResult, ErrorData> {
         ok_as("profiles", try_app!(self.app.list_profiles()))
+    }
+
+    #[tool(description = "Preview manual cleanup of an idle profile. Pass spec.categories, optional sites and exceptSites. After explicit user confirmation repeat the same spec with confirm=true and previewToken from the preview. If stale, preview again and request fresh confirmation. Cache and history require write. Other categories and overriding keepSites require profileAdmin. Override additionally requires confirmOverride=true. Check skipped and warnings for partial results.", output_schema = out::object())]
+    async fn clean_profile(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(a): Parameters<CleanProfileArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        ok_json(try_app!(
+            self.app
+                .clean_profile(&a.id, a.spec, &grant_of(&context))
+                .await
+        ))
+    }
+
+    #[tool(
+        description = "Inspect an idle profile offline by id. Returns category sizes and sites by registrable domain, with cookie names, flags and expiry, visits, attributable storage and last sign-in checks. Shared storage is counted only in category totals. Check warnings for partial results. Never returns cookie values, credentials or full URLs.",
+        output_schema = out::profile_report()
+    )]
+    async fn inspect_profile(
+        &self,
+        Parameters(a): Parameters<IdArg>,
+    ) -> Result<CallToolResult, ErrorData> {
+        ok_json(try_app!(self.app.inspect_profile(&a.id).await))
     }
 
     #[tool(description = "Read one profile's manifest.", output_schema = out::profile())]
@@ -745,20 +916,71 @@ impl WeaveMcp {
     }
 
     #[tool(
-        description = "Create a browser profile. Pass the manifest, e.g. \
-        {\"id\":\"acc-1\",\"fingerprint\":{\"preset\":\"mac-chrome\",\"locale\":\"en-US\",\"timezone\":\"America/New_York\"},\"proxy\":{\"url\":\"http://user:pass@host:port\"}}. \
-        Returns the saved manifest with the preset expanded.",
+        description = "Create a saved browser profile. It starts signed out, even with the same fingerprint as another profile. \
+        For example, pass profile={\"id\":\"shop\",\"fingerprint\":{\"preset\":\"mac-chrome\"}}. \
+        Choose storage.mode (private or shareable where supported) at creation. Retention rules under data are saved but inactive. Protected sites and cookie or storage clearing rules require profileAdmin. siteIsolation defaults to true. \
+        Returns the saved manifest with the preset expanded. To sign in, use open_session with this profile and headed=true, then close_session.",
         output_schema = out::profile()
     )]
     async fn create_profile(
         &self,
+        context: RequestContext<RoleServer>,
         Parameters(a): Parameters<CreateProfileArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let profile: Profile = match serde_json::from_value(a.profile) {
             Ok(p) => p,
             Err(e) => return tool_err(AppError::BadRequest(e.to_string())),
         };
-        ok_json(try_app!(self.app.create_profile(profile)))
+        let saved = try_app!(self.app.create_profile_for(&profile, &grant_of(&context)));
+        let mut response = ok_json(&saved)?;
+        if let Some(warning) = weave_profiles::creation_warning(&profile, &saved) {
+            response
+                .content
+                .push(rmcp::model::ContentBlock::text(warning));
+        }
+        Ok(response)
+    }
+
+    #[tool(description = "Edit an idle profile by id. Pass changed fields only. Login storage, id, site isolation and executable cannot change here. Retention rules are saved but inactive. data.afterRun.cache and history require write. Cookies, site storage and data.keepSites require profileAdmin. Warn the user before fingerprint changes and set confirmFingerprint only after confirmation. Returns the saved manifest.", output_schema = out::profile())]
+    async fn update_profile(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(a): Parameters<UpdateProfileArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let grant = grant_of(&context);
+        ok_json(try_app!(self.app.edit_profile_for(
+            &a.id,
+            a.patch,
+            &grant,
+            weave_profiles::EditOptions {
+                confirm_fingerprint: a.confirm_fingerprint,
+                ..Default::default()
+            }
+        )))
+    }
+
+    #[tool(description = "Open a visible browser on a saved profile for the person to sign in manually. Tell them to sign in and wait for them to finish. Use close_session with the returned id to save and run all configured checks.", output_schema = out::open_session())]
+    async fn open_profile_for_login(
+        &self,
+        Parameters(a): Parameters<IdArg>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let mut reply = ok_json(try_app!(self.app.open_profile_for_login(a.id).await))?;
+        reply.content.push(rmcp::model::ContentBlock::text(
+            "Ask the person to sign in in the Chrome window. Wait for confirmation before calling close_session. Other clients with run access can interact with this session."
+        ));
+        Ok(reply)
+    }
+
+    #[tool(description = "Run one named sign-in check or all configured checks headlessly on an idle profile. Returns signedIn (true for a match, false for no match, null for an error) and checkedAt per check.", output_schema = out::check_results())]
+    async fn check_profile_signin(
+        &self,
+        Parameters(a): Parameters<SignInArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        ok_json(try_app!(
+            self.app
+                .check_profile_signin(&a.id, a.name.as_deref())
+                .await
+        ))
     }
 
     #[tool(description = "List schedules with their timing, next and last run.", output_schema = out::schedules())]
@@ -931,9 +1153,11 @@ impl WeaveMcp {
     // ---- live sessions, recorder, debugger ----
 
     #[tool(
-        description = "Open a live browser to explore a site step by step. Optional profile, url, headed. \
-        Returns a session id (and a page snapshot when url is given). Close it with close_session.",
-        output_schema = out::session()
+        description = "Open a live browser. Pass profile to reuse its cookies and stored sign-in, or omit it for a temporary session. \
+        A saved profile is locked exclusively until close_session. If busy, check the holder in the error. \
+        Use headed=true for manual sign-in. Pass the returned id as sessionId. With url, check step.ok and step.snapshot. \
+        Close the session even if navigation fails.",
+        output_schema = out::open_session()
     )]
     async fn open_session(
         &self,
@@ -948,9 +1172,10 @@ impl WeaveMcp {
     }
 
     #[tool(
-        description = "Execute one step in a live session and get variables plus a page snapshot \
-        (url, title, visible text, clickable elements with CSS selectors).",
-        output_schema = out::session()
+        description = "Execute one step in the live browser. For example, pass {\"sessionId\":\"<id>\",\"step\":{\"type\":\"page.extract\",\"params\":{\"target\":\"h1\",\"into\":\"heading\"}}}. \
+        Check ok and optional error, then variables.heading and the updated snapshot. \
+        Variables persist across calls in this session. Runs one step without following graph edges. flow.call requires a scenario.",
+        output_schema = out::session_step()
     )]
     async fn session_step(
         &self,
@@ -959,7 +1184,12 @@ impl WeaveMcp {
         ok_json(try_app!(self.app.session_step(&a.session_id, a.step).await))
     }
 
-    #[tool(description = "Snapshot of the current page in a live session.", output_schema = out::object())]
+    #[tool(
+        description = "Inspect the active page now, without waiting for dynamic content. Returns url, title, up to 3,000 characters of body text \
+        and up to 150 visible interactive elements with CSS selectors. Elements outside the viewport can be included. \
+        If content is missing, use browser.waitFor via session_step, then inspect again. Use page.evaluate for data beyond these limits.",
+        output_schema = out::object()
+    )]
     async fn session_snapshot(
         &self,
         Parameters(a): Parameters<SessionIdArg>,
@@ -1060,27 +1290,35 @@ impl WeaveMcp {
         ))
     }
 
-    #[tool(description = "Close a live session or debugger and its browser.", output_schema = out::done("closed"))]
+    #[tool(
+        description = "Close the live session or debugger identified by sessionId and release its profile lock. \
+        Call this before reusing the profile in a run, including after errors or debugger completion. \
+        Saved profiles keep persistent cookies and site storage. Temporary browser data is discarded. Login sessions also return checks after running them headlessly.",
+        output_schema = out::close_session()
+    )]
     async fn close_session(
         &self,
         Parameters(a): Parameters<SessionIdArg>,
     ) -> Result<CallToolResult, ErrorData> {
-        try_app!(self.app.close_session(&a.session_id).await);
-        ok_json(json!({ "closed": a.session_id }))
+        let mut result = json!({ "closed": a.session_id });
+        if let Some(checks) = try_app!(self.app.close_session(&a.session_id).await) {
+            result["checks"] = json!(checks);
+        }
+        ok_json(result)
     }
 }
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for WeaveMcp {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(
-            ServerCapabilities::builder()
-                .enable_tools()
-                .enable_resources()
-                .build(),
-        )
-        .with_server_info(Implementation::new("weave", env!("CARGO_PKG_VERSION")))
-        .with_instructions(INSTRUCTIONS)
+        let capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources();
+        #[cfg(weave_skill)]
+        let capabilities = capabilities.enable_prompts();
+        ServerConfig::new(capabilities.build())
+            .with_server_info(Implementation::new("weave", crate::VERSION))
+            .with_instructions(INSTRUCTIONS)
     }
 
     /// Only the tools the caller's key may use.
@@ -1094,7 +1332,11 @@ impl ServerHandler for WeaveMcp {
             .tool_router
             .list_all()
             .into_iter()
-            .filter(|t| grant.allows(tool_scope(&t.name)))
+            .filter(|t| {
+                grant.allows(tool_scope(&t.name))
+                    || (matches!(t.name.as_ref(), "update_profile" | "clean_profile")
+                        && grant.allows(Scope::ProfileAdmin))
+            })
             .collect();
         Ok(ListToolsResult::with_all_items(tools))
     }
@@ -1114,6 +1356,11 @@ impl ServerHandler for WeaveMcp {
         {
             need = Scope::Admin;
         }
+        if matches!(request.name.as_ref(), "update_profile" | "clean_profile")
+            && grant.allows(Scope::ProfileAdmin)
+        {
+            need = Scope::ProfileAdmin;
+        }
         if !grant.allows(need) {
             return Ok(CallToolResult::structured_error(json!({
                 "error": format!("this API key lacks the '{}' scope that {} needs", need.as_str(), request.name)
@@ -1122,6 +1369,46 @@ impl ServerHandler for WeaveMcp {
         }
         let tcc = ToolCallContext::new(self, request, context);
         self.tool_router.call(tcc).await
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, ErrorData> {
+        let prompts = if docs::SKILL.is_some() && grant_of(&context).allows(Scope::Read) {
+            vec![Prompt::new(WORKFLOW, Some(WORKFLOW_DESCRIPTION), None)]
+        } else {
+            vec![]
+        };
+        Ok(ListPromptsResult::with_all_items(prompts))
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, ErrorData> {
+        if !grant_of(&context).allows(Scope::Read) {
+            return Err(ErrorData::invalid_request(
+                "this API key lacks the 'read' scope",
+                None,
+            ));
+        }
+        let skill = docs::SKILL
+            .filter(|_| request.name == WORKFLOW)
+            .ok_or_else(|| ErrorData::invalid_params("unknown prompt", None))?;
+        if request.arguments.is_some_and(|args| !args.is_empty()) {
+            return Err(ErrorData::invalid_params(
+                "weave-workflow takes no arguments",
+                None,
+            ));
+        }
+        Ok(
+            GetPromptResult::new(vec![PromptMessage::new_text(Role::User, skill)])
+                .with_description(WORKFLOW_DESCRIPTION)
+                .into(),
+        )
     }
 
     async fn list_resources(
@@ -1143,6 +1430,7 @@ impl ServerHandler for WeaveMcp {
                 .with_description("Every step type with its help and params")
                 .with_mime_type("application/json"),
         ];
+        list.extend(docs::resources());
         for s in self.app.list_scenarios().unwrap_or_default() {
             if let Some(name) = s.get("name").and_then(Value::as_str) {
                 let mut r = Resource::new(
@@ -1222,6 +1510,9 @@ impl WeaveMcp {
             .ok_or_else(|| AppError::NotFound(format!("{uri}: not a weave:// address")))?;
         let (kind, tail) = rest.split_once('/').unwrap_or((rest, ""));
         match (kind, tail) {
+            ("docs", _) => {
+                docs::read(uri).ok_or_else(|| AppError::NotFound(format!("no resource {uri}")))
+            }
             ("schema", "scenario") => Ok(ResourceContents::text(
                 weave_schema::scenario_json_schema(),
                 uri,
@@ -1232,7 +1523,7 @@ impl WeaveMcp {
                 uri,
             )
             .with_mime_type("application/schema+json")),
-            ("steps", "") => Ok(json_of(weave_schema::steps::catalogue_json())),
+            ("steps", "") => Ok(json_of(crate::step_help::catalogue(true))),
             ("scenarios", name) if !name.is_empty() => {
                 let sc = self.app.get_scenario(name)?;
                 Ok(json_of(serde_json::to_value(sc).unwrap_or_default()))
@@ -1377,7 +1668,8 @@ pub fn http_service(
 }
 
 /// Serve MCP over stdin/stdout until the client disconnects.
-pub async fn serve_stdio(app: App) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub async fn serve_stdio(mut app: App) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    app.lock_context.process = weave_profiles::Process::McpStdio;
     let service = WeaveMcp::new(app.clone())
         .serve(rmcp::transport::stdio())
         .await?;

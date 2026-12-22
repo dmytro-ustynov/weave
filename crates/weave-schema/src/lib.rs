@@ -6,6 +6,7 @@
 
 pub mod fingerprint;
 pub mod paths;
+pub mod private_fs;
 pub mod profile;
 pub mod scenario;
 pub mod secrets;

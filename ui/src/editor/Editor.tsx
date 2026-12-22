@@ -331,22 +331,18 @@ export function Editor({ tabKey, name: initialName, initial, active, catalogue, 
 
   /** Folder of this scenario inside the scenarios folder. */
   const folder = (name ?? fileName).split('/').slice(0, -1).join('/');
-  /** Where a step's `file` may live, in the order runs look for it. */
-  const candidates = (file: string) => [...(folder ? [`${folder}/${file}`] : []), file];
-  const stepsUsing = (path: string) => scenario.steps.filter((st) => typeof st.params?.file === 'string' && candidates(st.params.file as string).includes(path)).map((st) => st.id);
+  const scriptPath = (file: string) => folder ? `${folder}/${file}` : file;
+  const stepsUsing = (path: string) => scenario.steps.filter((st) => typeof st.params?.file === 'string' && scriptPath(st.params.file) === path).map((st) => st.id);
 
   const openScript = async (file: string) => {
-    for (const path of candidates(file)) {
-      try {
-        await api.readFile('scenarios', path);
-        setPanel({ root: 'scenarios', path, seq: Date.now() });
-        setPanelState({ dirty: false, text: null });
-        return;
-      } catch {
-        /* try the next place */
-      }
+    const path = scriptPath(file);
+    try {
+      await api.readFile('scenarios', path);
+      setPanel({ root: 'scenarios', path, seq: Date.now() });
+      setPanelState({ dirty: false, text: null });
+    } catch {
+      setStatus(`Cannot open scenarios/${path}.${name ? '' : ' Save the scenario first.'}`);
     }
-    setStatus(`${file} is not in ${folder ? `${folder}/ or ` : ''}the scenarios folder.${name ? '' : ' Save the scenario first.'}`);
   };
 
   const showInGraph = (ids: string[]) => {
@@ -640,6 +636,7 @@ export function Editor({ tabKey, name: initialName, initial, active, catalogue, 
           )}
           {debugOpen && view === 'graph' && (
             <DebugPanel
+              savedName={name}
               scenario={scenario}
               breakpoints={breakpoints}
               profiles={profiles}

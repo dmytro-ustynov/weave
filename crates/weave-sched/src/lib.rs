@@ -19,7 +19,7 @@ use weave_browser::{BrowserDriver, ChromeDriver, DriverError, LaunchOptions};
 use weave_exec::StepEvent;
 use weave_exec::preview::Preview;
 use weave_exec::{RunInfo, RunReport, RunStatus, Runner};
-use weave_profiles::ProfileStore;
+use weave_profiles::{Holder, LockContext, ProfileStore};
 use weave_schema::Scenario;
 
 /// Starts browsers. Swappable so the scheduler can be tested without Chrome.
@@ -51,6 +51,8 @@ pub type StepHook = Arc<dyn Fn(usize, &StepEvent) + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct BatchOptions {
+    /// Which process and caller to identify when a job holds a profile.
+    pub lock_context: LockContext,
     /// Most jobs running at once. Capped at the profile pool size. A task's
     /// [`TaskControl`] can change it while running.
     pub concurrency: usize,
@@ -509,10 +511,19 @@ async fn execute<L: Launcher>(
     let profile = info.profile.clone();
     let profile_id = profile.as_deref();
     let out_dir = opts.out_root.join(format!("job-{}", job.index));
+    weave_schema::private_fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
     let (mut launch, _lock) = match (profile_id, store) {
         (Some(id), Some(store)) => {
+            let lock = store
+                .lock_for(
+                    id,
+                    opts.lock_context,
+                    Holder::Run,
+                    &info.id,
+                    Some(&scenario.name),
+                )
+                .map_err(|e| e.to_string())?;
             let profile = store.load(id).map_err(|e| e.to_string())?;
-            let lock = store.lock(id).map_err(|e| e.to_string())?;
             let launch = store.launch_options(&profile).map_err(|e| e.to_string())?;
             (launch, Some(lock))
         }

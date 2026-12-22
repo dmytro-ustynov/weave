@@ -3,10 +3,10 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use weave_schema::private_fs;
 
 use serde_json::Value;
 use sqlx::Row;
@@ -74,7 +74,7 @@ impl Admission for Budget {
     }
 }
 
-/// Finished runs in `<out>/history.db`, so the run list survives restarts.
+/// Finished runs in `<out>/.weave/history.db`, so the run list survives restarts.
 pub struct History {
     path: PathBuf,
     pool: OnceCell<Option<sqlx::SqlitePool>>,
@@ -105,15 +105,13 @@ impl History {
 
     async fn open(&self) -> Result<sqlx::SqlitePool, sqlx::Error> {
         if let Some(dir) = self.path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            private_fs::create_dir_all(dir)?;
         }
-        let opts = sqlx::sqlite::SqliteConnectOptions::from_str(&format!(
-            "sqlite://{}",
-            self.path.display()
-        ))?
-        .create_if_missing(true)
-        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-        .busy_timeout(Duration::from_secs(10));
+        private_fs::ensure_file(&self.path)?;
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&self.path)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(10));
         let pool = sqlx::pool::PoolOptions::new()
             .max_connections(2)
             .connect_with(opts)
@@ -233,13 +231,36 @@ mod tests {
     #[tokio::test]
     async fn history_round_trip() {
         let dir = tempfile::tempdir().unwrap();
-        let h = History::new(dir.path().join("out/history.db"));
+        let h = History::new(dir.path().join("out/.weave/history.db"));
         for (id, sc, at) in [("r1", "a", 1), ("r2", "b", 2), ("r3", "a", 3)] {
             h.save(&json!({
                 "id": id, "scenario": sc, "startedAt": at,
                 "results": [{ "index": 0, "report": { "events": [1, 2], "variables": {} } }]
             }))
             .await;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for (name, mode) in [
+                ("out", 0o700),
+                ("out/.weave", 0o700),
+                ("out/.weave/history.db", 0o600),
+                ("out/.weave/history.db-wal", 0o600),
+                ("out/.weave/history.db-shm", 0o600),
+            ] {
+                assert_eq!(
+                    dir.path()
+                        .join(name)
+                        .metadata()
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    mode,
+                    "{name}"
+                );
+            }
         }
         let all = h.list(None, 10).await;
         assert_eq!(

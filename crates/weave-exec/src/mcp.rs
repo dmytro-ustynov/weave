@@ -94,7 +94,7 @@ pub async fn run(server: Server, op: Op, timeout: Duration) -> Result<Value, Ste
                 cwd,
             } => {
                 if !cwd.is_dir() {
-                    tokio::fs::create_dir_all(&cwd).await.map_err(err)?;
+                    weave_schema::private_fs::create_dir_all(&cwd).map_err(err)?;
                 }
                 let mut cmd = tokio::process::Command::new(&command);
                 cmd.args(&args)

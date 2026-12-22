@@ -7,6 +7,7 @@ const SCOPES: { scope: ApiScope; help: string }[] = [
   { scope: 'read', help: 'see scenarios, runs, profiles, schedules and files' },
   { scope: 'run', help: 'start, pause and cancel runs; open browser sessions' },
   { scope: 'write', help: 'save and delete scenarios, schedules, profiles and files' },
+  { scope: 'profileAdmin', help: 'manage protected sites, cookie and storage rules, and cleanup of sensitive profile data' },
   { scope: 'admin', help: 'everything, including keys, secrets and settings' },
 ];
 

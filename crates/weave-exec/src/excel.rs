@@ -171,9 +171,10 @@ pub fn write(
         }
     }
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        weave_schema::private_fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    wb.save(path)
+    let file = weave_schema::private_fs::create(path).map_err(|e| e.to_string())?;
+    wb.save_to_writer(file)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(rows.len())
 }

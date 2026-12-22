@@ -29,18 +29,28 @@ pub enum Scope {
     Run,
     /// Save and delete scenarios, files, schedules and profiles; install browsers.
     Write,
+    /// Manage protected sites, cookies and site storage retention.
+    #[serde(rename = "profileAdmin")]
+    ProfileAdmin,
     /// Secrets, API keys and machine settings.
     Admin,
 }
 
 impl Scope {
-    pub const ALL: [Scope; 4] = [Scope::Read, Scope::Run, Scope::Write, Scope::Admin];
+    pub const ALL: [Scope; 5] = [
+        Scope::Read,
+        Scope::Run,
+        Scope::Write,
+        Scope::ProfileAdmin,
+        Scope::Admin,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Scope::Read => "read",
             Scope::Run => "run",
             Scope::Write => "write",
+            Scope::ProfileAdmin => "profileAdmin",
             Scope::Admin => "admin",
         }
     }
@@ -183,11 +193,11 @@ impl KeyStore {
     fn save(&self, f: &KeyFile) -> Result<(), String> {
         let p = self.path.as_ref().ok_or("no API key file configured")?;
         if let Some(dir) = p.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            weave_schema::private_fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         let tmp = p.with_extension("json.tmp");
         let text = serde_json::to_vec_pretty(f).map_err(|e| e.to_string())?;
-        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+        weave_schema::private_fs::write(&tmp, text).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -208,7 +218,7 @@ impl KeyStore {
     /// Make a key; the returned string is the only time its secret is shown.
     pub fn create(&self, name: &str, scopes: &[Scope]) -> Result<(KeyInfo, String), String> {
         if scopes.is_empty() {
-            return Err("give at least one scope: read, run, write or admin".into());
+            return Err("give at least one scope: read, run, write, profileAdmin or admin".into());
         }
         let _g = self.lock.lock().unwrap();
         let mut f = self.load();
@@ -319,6 +329,7 @@ pub fn rest_scope(method: &Method, path: &str) -> Scope {
     let read = method == Method::GET || method == Method::HEAD;
     match first {
         "keys" | "secrets" if !read || first == "keys" => Scope::Admin,
+        "app" if p == "/app/settings" => Scope::Admin,
         "app" => {
             if read {
                 Scope::Read
@@ -326,6 +337,13 @@ pub fn rest_scope(method: &Method, path: &str) -> Scope {
                 Scope::Admin
             }
         }
+        "profiles"
+            if method == Method::POST
+                && (p.ends_with("/signin") || p.ends_with("/check-signin")) =>
+        {
+            Scope::Run
+        }
+        "profiles" if method == Method::PUT => Scope::Admin,
         "system" if !read => Scope::Admin,
         "validate" => Scope::Read,
         "runs" | "sessions" | "debug" if !read => Scope::Run,
@@ -379,7 +397,18 @@ pub async fn layer(State(auth): State<Auth>, mut req: Request, next: Next) -> Re
     };
     if path.starts_with("/api/") && path != "/api/v1/health" {
         let need = rest_scope(req.method(), &path);
-        if !grant.allows(need) {
+        let retention_edit = req.method() == Method::PATCH
+            && path
+                .strip_prefix("/api/v1/profiles/")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+            && grant.allows(Scope::ProfileAdmin);
+        let profile_clean = req.method() == Method::POST
+            && path
+                .strip_prefix("/api/v1/profiles/")
+                .and_then(|p| p.strip_suffix("/clean"))
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+            && grant.allows(Scope::ProfileAdmin);
+        if !grant.allows(need) && !retention_edit && !profile_clean {
             return (
                 StatusCode::FORBIDDEN,
                 Json(json!({ "error": format!("this key lacks the '{}' scope", need.as_str()) })),
@@ -419,12 +448,19 @@ mod tests {
         assert_eq!(s(Method::GET, "/api/v1/runs"), Scope::Read);
         assert_eq!(s(Method::POST, "/api/v1/runs"), Scope::Run);
         assert_eq!(s(Method::PATCH, "/api/v1/runs/r1"), Scope::Run);
+        assert_eq!(
+            s(Method::PUT, "/api/v1/profiles/a/site-isolation"),
+            Scope::Admin
+        );
+        assert_eq!(s(Method::POST, "/api/v1/profiles"), Scope::Write);
         assert_eq!(s(Method::PUT, "/api/v1/scenarios/a"), Scope::Write);
         assert_eq!(s(Method::POST, "/api/v1/schedules/a/run"), Scope::Run);
         assert_eq!(s(Method::PUT, "/api/v1/schedules/a"), Scope::Write);
         assert_eq!(s(Method::GET, "/api/v1/secrets"), Scope::Read);
         assert_eq!(s(Method::PUT, "/api/v1/secrets/x"), Scope::Admin);
         assert_eq!(s(Method::GET, "/api/v1/keys"), Scope::Admin);
+        assert_eq!(s(Method::GET, "/api/v1/app/settings"), Scope::Admin);
+        assert_eq!(s(Method::PUT, "/api/v1/app/settings"), Scope::Admin);
         assert_eq!(s(Method::PUT, "/api/v1/system"), Scope::Admin);
         assert_eq!(s(Method::POST, "/api/v1/validate"), Scope::Read);
         assert_eq!(s(Method::POST, "/api/v1/sessions"), Scope::Run);

@@ -102,9 +102,10 @@ pub async fn download<D: BrowserDriver>(
         return Err(StepError::Net(format!("{} answered {status}", req.url)));
     }
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        tokio::fs::create_dir_all(dir).await.map_err(net_err)?;
+        weave_schema::private_fs::create_dir_all(dir).map_err(net_err)?;
     }
-    let mut file = tokio::fs::File::create(path).await.map_err(net_err)?;
+    let mut file =
+        tokio::fs::File::from_std(weave_schema::private_fs::create(path).map_err(net_err)?);
     let mut bytes = 0u64;
     let mut stream = res.bytes_stream();
     while let Some(chunk) = stream.next().await {

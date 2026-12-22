@@ -2,6 +2,11 @@
 //! service layer ([`App`]), so people, programs and AI agents get the same
 //! capabilities.
 
+/// Git description of this checkout, or "unknown" in source archives.
+pub const BUILD: &str = env!("WEAVE_BUILD");
+/// Release version with source revision as SemVer build metadata.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("WEAVE_BUILD"));
+
 pub mod app;
 pub mod auth;
 pub mod mcp;
@@ -9,6 +14,8 @@ pub mod openapi;
 pub mod record;
 pub mod rest;
 pub mod schedule;
+pub mod settings;
+mod step_help;
 pub mod tasks;
 pub mod tls;
 mod ui;

@@ -11,6 +11,10 @@
         "headless": true
       }
     },
+    "data": {
+      "description": "Saved retention preferences. Automatic clearing is not active yet.",
+      "$ref": "#/$defs/ProfileData"
+    },
     "fingerprint": {
       "$ref": "#/$defs/Fingerprint",
       "default": {}
@@ -22,6 +26,31 @@
       "anyOf": [
         {
           "$ref": "#/$defs/Proxy"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "signInChecks": {
+      "description": "Named, user-configured checks. Results live outside the manifest.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/SignInCheck"
+      }
+    },
+    "siteIsolation": {
+      "description": "Defaults to true at creation and false for legacy manifests.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "storage": {
+      "description": "Chosen at creation. Old manifests without storage keep their original login backend.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Storage"
         },
         {
           "type": "null"
@@ -44,6 +73,28 @@
     "id"
   ],
   "$defs": {
+    "AfterRun": {
+      "type": "object",
+      "properties": {
+        "cache": {
+          "$ref": "#/$defs/Retention",
+          "default": "keep"
+        },
+        "cookies": {
+          "$ref": "#/$defs/Retention",
+          "default": "keep"
+        },
+        "history": {
+          "$ref": "#/$defs/Retention",
+          "default": "keep"
+        },
+        "storage": {
+          "$ref": "#/$defs/Retention",
+          "default": "keep"
+        }
+      },
+      "additionalProperties": false
+    },
     "BrowserSpec": {
       "type": "object",
       "properties": {
@@ -177,6 +228,37 @@
       },
       "additionalProperties": false
     },
+    "Keyring": {
+      "type": "string",
+      "enum": [
+        "libsecret",
+        "kwallet5",
+        "kwallet6"
+      ]
+    },
+    "ProfileData": {
+      "type": "object",
+      "properties": {
+        "afterRun": {
+          "$ref": "#/$defs/AfterRun",
+          "default": {
+            "cache": "keep",
+            "cookies": "keep",
+            "history": "keep",
+            "storage": "keep"
+          }
+        },
+        "keepSites": {
+          "description": "Hostnames to keep, including their subdomains.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "Proxy": {
       "type": "object",
       "properties": {
@@ -188,6 +270,13 @@
       "additionalProperties": false,
       "required": [
         "url"
+      ]
+    },
+    "Retention": {
+      "type": "string",
+      "enum": [
+        "keep",
+        "clear"
       ]
     },
     "Screen": {
@@ -213,6 +302,53 @@
       "required": [
         "w",
         "h"
+      ]
+    },
+    "SignInCheck": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "description": "Standard Weave element target, such as a CSS string or role object."
+        },
+        "url": {
+          "description": "HTTP or HTTPS page to open headlessly.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "url",
+        "target"
+      ]
+    },
+    "Storage": {
+      "type": "object",
+      "properties": {
+        "keyring": {
+          "description": "Linux private profiles must reopen with the same keyring.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Keyring"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mode": {
+          "$ref": "#/$defs/StorageMode"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "mode"
+      ]
+    },
+    "StorageMode": {
+      "type": "string",
+      "enum": [
+        "private",
+        "shareable"
       ]
     },
     "Webgl": {

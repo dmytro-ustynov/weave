@@ -70,10 +70,10 @@ impl Secrets {
             msg: e.to_string(),
         };
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).map_err(err)?;
+            crate::private_fs::create_dir_all(dir).map_err(err)?;
         }
         let json = serde_json::to_string_pretty(&self.values).expect("serialises");
-        std::fs::write(path, json + "\n").map_err(err)?;
+        crate::private_fs::write(path, json + "\n").map_err(err)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

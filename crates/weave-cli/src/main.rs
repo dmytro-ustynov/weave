@@ -4,18 +4,19 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use weave_browser::{BrowserDriver, ChromeDriver, LaunchOptions};
 use weave_exec::{RunStatus, Runner};
-use weave_profiles::ProfileStore;
+use weave_profiles::{Holder, LockContext, ProfileStore};
 use weave_sched::{BatchOptions, ChromeLauncher, Job, TaskControl, TaskPlan, run_task};
-use weave_schema::profile::{BrowserSpec, Fingerprint, Proxy, Screen};
+use weave_schema::profile::{BrowserSpec, Fingerprint, Proxy, Screen, Storage, StorageMode};
 use weave_schema::{Profile, Scenario, Secrets, Severity, validate};
 
 /// Weave: open-format browser automation.
 #[derive(Parser)]
-#[command(name = "weave", version)]
+#[command(name = "weave", version = weave_server::VERSION)]
 struct Cli {
     /// Folder that holds browser profiles.
     #[arg(
@@ -48,8 +49,20 @@ struct Cli {
     /// Let scenarios run programs and shell commands (`ext.exec`).
     #[arg(long, global = true, env = "WEAVE_ALLOW_EXEC")]
     allow_exec: bool,
+    #[command(flatten)]
+    files: FileArgs,
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Args)]
+struct FileArgs {
+    /// Give scenarios unrestricted host file access. Only use with trusted scenarios.
+    #[arg(long, global = true, env = "WEAVE_ALLOW_HOST_FILES")]
+    allow_host_files: bool,
+    /// Shared scenario data folder.
+    #[arg(long, global = true, default_value = "data", env = "WEAVE_DATA")]
+    data_dir: PathBuf,
 }
 
 #[derive(Subcommand)]
@@ -135,7 +148,7 @@ enum Command {
         #[command(flatten)]
         server: ServerArgs,
     },
-    /// Create, list and inspect browser profiles.
+    /// Create, list, inspect and edit browser profiles.
     #[command(subcommand)]
     Profile(ProfileCmd),
     /// List fingerprint presets for `profile create --preset`.
@@ -177,7 +190,7 @@ enum SecretCmd {
 
 #[derive(Subcommand)]
 enum KeyCmd {
-    /// Make a key and print it once. Scopes: read, run, write, admin.
+    /// Make a key and print it once. Scopes: read, run, write, profileAdmin, admin.
     Create {
         name: String,
         #[arg(long, value_delimiter = ',', default_value = "read,run")]
@@ -228,9 +241,6 @@ struct ServerArgs {
     /// Folder for run and session output.
     #[arg(long, default_value = "out")]
     out: PathBuf,
-    /// Folder for scenario data (CSV results, input lists) shown in the editor.
-    #[arg(long, default_value = "data", env = "WEAVE_DATA")]
-    data_dir: PathBuf,
     /// Folder with *.schedule.json files (checked every 15 seconds by `serve`).
     #[arg(long, default_value = "schedules")]
     schedules_dir: PathBuf,
@@ -250,6 +260,7 @@ fn app_from(
     profiles_dir: PathBuf,
     secrets_path: PathBuf,
     allow_exec: bool,
+    files: FileArgs,
     browsers_dir: Option<PathBuf>,
     api_keys: PathBuf,
 ) -> weave_server::App {
@@ -261,9 +272,11 @@ fn app_from(
         secrets_path: Some(abs(secrets_path)),
         schedules_dir: abs(args.schedules_dir),
         allow_exec,
+        allow_host_files: files.allow_host_files,
+        settings_path: weave_server::settings::path(),
         browsers_dir: browsers_dir.map(abs),
         ui_state_path: Some(abs(args.out.join(".ui-state.json"))),
-        data_dir: Some(abs(args.data_dir)),
+        data_dir: Some(abs(files.data_dir)),
         max_browsers: args.max_browsers,
         api_keys_path: Some(abs(api_keys)),
         default_launch: LaunchOptions {
@@ -275,13 +288,18 @@ fn app_from(
 }
 
 /// `flow.call` names resolve next to the scenario file.
-fn run_env(file: &std::path::Path, allow_exec: bool) -> weave_exec::RunEnv {
+fn run_env(file: &Path, allow_exec: bool, files: FileArgs) -> weave_exec::RunEnv {
     let dir = std::path::absolute(file)
         .ok()
         .and_then(|p| p.parent().map(PathBuf::from));
     weave_exec::RunEnv {
         scenarios_dir: dir.clone(),
         scenario_dir: dir,
+        data_dir: Some(files.data_dir),
+        allow_host_files: files.allow_host_files,
+        allowed_folders: weave_server::settings::Settings::grants(
+            weave_server::settings::path().as_deref(),
+        ),
         allow_exec,
     }
 }
@@ -291,6 +309,17 @@ enum ProfileCmd {
     /// Create a profile folder with a manifest and an empty browser data dir.
     Create {
         id: String,
+        /// Login storage. Shareable folders may expose signed-in accounts.
+        #[arg(long, value_parser = PossibleValuesParser::new(["private", "shareable"])
+            .map(|mode| match mode.as_str() {
+                "private" => StorageMode::Private,
+                "shareable" => StorageMode::Shareable,
+                _ => unreachable!(),
+            }))]
+        storage: Option<StorageMode>,
+        /// Keep cross-site frames isolated in separate processes.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        site_isolation: bool,
         /// Fingerprint preset, e.g. mac-chrome (see `weave fingerprints`).
         #[arg(long)]
         preset: Option<String>,
@@ -315,6 +344,54 @@ enum ProfileCmd {
         /// Pin an installed browser build (see `weave browser list`).
         #[arg(long)]
         browser_version: Option<String>,
+    },
+    /// Preview or confirm manual cleanup of an idle profile.
+    Clean {
+        id: String,
+        /// Comma-separated cookies, storage, cache, history, logins, autofill, permissions.
+        #[arg(long, value_delimiter = ',', required = true)]
+        categories: Vec<String>,
+        /// Restrict to hostnames and their subdomains.
+        #[arg(long, value_delimiter = ',')]
+        sites: Vec<String>,
+        /// Extra protected hosts, even when overriding keepSites.
+        #[arg(long, value_delimiter = ',')]
+        except_sites: Vec<String>,
+        #[arg(long)]
+        override_keep_sites: bool,
+        /// Execute the reviewed cleanup.
+        #[arg(long, requires = "preview_token")]
+        confirm: bool,
+        /// Copy previewToken from the preview of this exact cleanup.
+        #[arg(long, requires = "confirm")]
+        preview_token: Option<String>,
+        /// Acknowledge overriding the saved keepSites list.
+        #[arg(long, requires = "override_keep_sites")]
+        confirm_override: bool,
+    },
+    /// Show offline browser data sizes and site metadata for an idle profile.
+    Inspect { id: String },
+    /// Open a visible browser, then run configured checks when you finish signing in.
+    Signin { id: String },
+    /// Run a named sign-in check, or all configured checks, headlessly.
+    CheckSignin { id: String, name: Option<String> },
+    /// Apply a JSON file of changed fields to an idle profile.
+    Edit {
+        id: String,
+        /// Browser and fingerprint merge by field. Other settings replace the whole field.
+        patch: PathBuf,
+        /// Sites may notice changes. Changing preset regenerates the machine except locale and timezone.
+        #[arg(long)]
+        confirm_fingerprint: bool,
+        /// Changing storage may require signing in again on every site.
+        #[arg(long)]
+        confirm_storage: bool,
+    },
+    /// Change site isolation on an idle profile.
+    SetSiteIsolation {
+        id: String,
+        #[arg(action = clap::ArgAction::Set)]
+        enabled: bool,
     },
     /// List profiles.
     List {
@@ -381,6 +458,10 @@ fn default_launch(args: &RunArgs, browsers: &Path) -> Result<LaunchOptions> {
         Some(preset) => {
             let p = Profile {
                 id: "adhoc".into(),
+                storage: None,
+                site_isolation: None,
+                data: Default::default(),
+                sign_in_checks: Default::default(),
                 tags: Vec::new(),
                 browser: BrowserSpec::default(),
                 fingerprint: Fingerprint {
@@ -433,6 +514,25 @@ async fn main() -> Result<ExitCode> {
         .with_writer(std::io::stderr)
         .init();
 
+    // A launcher may pass the entire command as one argument. Keep valid
+    // --option=values with spaces intact and never echo potential secrets.
+    if let Some(first) = std::env::args_os().nth(1) {
+        let first = first.to_string_lossy();
+        let command_or_flag = first
+            .strip_prefix("--")
+            .and_then(|option| option.split_once('='))
+            .map_or(first.as_ref(), |(name, _)| name);
+        if command_or_flag.contains(' ') {
+            eprintln!(
+                r#"error: the first argument contains spaces. Pass the command, each flag and each value as separate entries. Keep each path in one entry, even if it contains spaces.
+
+Example MCP configuration:
+args = ["mcp", "--scenarios-dir", "My Scenarios", "--profiles-dir", "My Profiles", "--headed"]"#
+            );
+            return Ok(ExitCode::from(2));
+        }
+    }
+
     let cli = Cli::parse();
     let mut store = ProfileStore::new(&cli.profiles_dir);
     if let Some(d) = &cli.browsers_dir {
@@ -481,8 +581,14 @@ async fn main() -> Result<ExitCode> {
             let scenario = load_valid(&file)?;
             let (mut launch, _lock) = match &profile {
                 Some(id) => {
+                    let lock = store.lock_for(
+                        id,
+                        LockContext::default(),
+                        Holder::Run,
+                        &format!("cli-{}", std::process::id()),
+                        Some(&scenario.name),
+                    )?;
                     let p = store.load(id)?;
-                    let lock = store.lock(id)?;
                     (store.launch_options(&p)?, Some(lock))
                 }
                 None => (default_launch(&common, store.browsers_dir())?, None),
@@ -496,9 +602,10 @@ async fn main() -> Result<ExitCode> {
             weave_profiles::apply_secrets(&mut launch, &secrets)?;
             let mut driver = ChromeDriver::launch(launch).await?;
             let mut runner = Runner::new(&scenario, &mut driver, inputs.into_iter().collect());
+            weave_schema::private_fs::create_dir_all(&common.out)?;
             runner.out_dir = common.out;
             runner.secrets = secrets;
-            runner.env = run_env(&file, cli.allow_exec);
+            runner.env = run_env(&file, cli.allow_exec, cli.files);
             runner.slow_mo = Duration::from_millis(common.slow_mo);
             let report = runner.run().await;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -558,7 +665,7 @@ async fn main() -> Result<ExitCode> {
                 headless: common.headed.then_some(false),
                 slow_mo: Duration::from_millis(common.slow_mo),
                 secrets: load_secrets()?,
-                env: run_env(&file, cli.allow_exec),
+                env: run_env(&file, cli.allow_exec, cli.files),
                 limits: weave_sched::ResourceLimits {
                     min_free_mem_mb: min_free_mem,
                     max_cpu_percent: max_cpu,
@@ -608,10 +715,10 @@ async fn main() -> Result<ExitCode> {
                 },
             )
             .await;
-            std::fs::create_dir_all(&common.out)?;
+            weave_schema::private_fs::create_dir_all(&common.out)?;
             let report_path = common.out.join("batch-report.json");
             let report = json!({ "summary": summary, "jobs": results });
-            std::fs::write(&report_path, serde_json::to_string_pretty(&report)?)?;
+            weave_schema::private_fs::write(&report_path, serde_json::to_string_pretty(&report)?)?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
             eprintln!("full report: {}", report_path.display());
             Ok(if summary.failed == 0 {
@@ -644,6 +751,7 @@ async fn main() -> Result<ExitCode> {
                 cli.profiles_dir.clone(),
                 cli.secrets.clone(),
                 cli.allow_exec,
+                cli.files,
                 cli.browsers_dir.clone(),
                 cli.api_keys.clone(),
             );
@@ -679,6 +787,7 @@ async fn main() -> Result<ExitCode> {
                 cli.profiles_dir.clone(),
                 cli.secrets.clone(),
                 cli.allow_exec,
+                cli.files,
                 cli.browsers_dir.clone(),
                 cli.api_keys.clone(),
             );
@@ -696,7 +805,9 @@ async fn main() -> Result<ExitCode> {
                         .iter()
                         .map(|s| {
                             Scope::parse(s).ok_or_else(|| {
-                                anyhow::anyhow!("unknown scope '{s}' (read, run, write, admin)")
+                                anyhow::anyhow!(
+                                    "unknown scope '{s}' (read, run, write, profileAdmin, admin)"
+                                )
                             })
                         })
                         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -816,7 +927,93 @@ async fn main() -> Result<ExitCode> {
         }
         Command::Profile(cmd) => {
             match cmd {
+                ProfileCmd::Clean {
+                    id,
+                    categories,
+                    sites,
+                    except_sites,
+                    override_keep_sites,
+                    confirm,
+                    preview_token,
+                    confirm_override,
+                } => {
+                    let spec = weave_schema::profile::CleanSpec {
+                        categories: serde_json::from_value(json!(categories))?,
+                        sites,
+                        except_sites,
+                        override_keep_sites,
+                        confirm,
+                        preview_token,
+                        confirm_override,
+                    };
+                    let report = store
+                        .clean(&id, spec, LockContext::default(), load_secrets()?)
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                }
+                ProfileCmd::Inspect { id } => {
+                    let report = store.inspect(&id, LockContext::default()).await?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                }
+                ProfileCmd::Signin { id } => {
+                    let lock =
+                        store.lock_for(&id, LockContext::default(), Holder::Login, &id, None)?;
+                    let secrets = load_secrets()?;
+                    let mut launch = store.launch_options(&store.load(&id)?)?;
+                    launch.headless = false;
+                    weave_profiles::apply_secrets(&mut launch, &secrets)?;
+                    let mut driver = ChromeDriver::launch(launch).await?;
+                    eprintln!(
+                        "Sign in in Chrome. Close the window or press Ctrl+C here to close and save."
+                    );
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {},
+                        _ = async {
+                            while !driver.windows_closed().await {
+                                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                            }
+                        } => {}
+                    }
+                    driver.close().await?;
+                    let checks = store.check_sign_in(&id, None, &secrets, &lock).await?;
+                    println!("{}", serde_json::to_string_pretty(&checks)?);
+                }
+                ProfileCmd::CheckSignin { id, name } => {
+                    let lock =
+                        store.lock_for(&id, LockContext::default(), Holder::Check, &id, None)?;
+                    let secrets = load_secrets()?;
+                    let checks = store
+                        .check_sign_in(&id, name.as_deref(), &secrets, &lock)
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&checks)?);
+                }
+                ProfileCmd::Edit {
+                    id,
+                    patch,
+                    confirm_fingerprint,
+                    confirm_storage,
+                } => {
+                    let changes = serde_json::from_slice(&std::fs::read(patch)?)?;
+                    let saved = store.update(
+                        &id,
+                        changes,
+                        LockContext::default(),
+                        weave_profiles::EditOptions {
+                            admin: true,
+                            profile_admin: true,
+                            confirm_fingerprint,
+                            confirm_storage,
+                        },
+                    )?;
+                    println!("{}", serde_json::to_string_pretty(&saved)?);
+                }
+                ProfileCmd::SetSiteIsolation { id, enabled } => {
+                    let saved = store.set_site_isolation(&id, enabled, LockContext::default())?;
+                    println!("{}", serde_json::to_string_pretty(&saved)?);
+                }
                 ProfileCmd::Create {
+                    storage,
+                    site_isolation,
                     id,
                     preset,
                     tags,
@@ -833,6 +1030,13 @@ async fn main() -> Result<ExitCode> {
                     }
                     let profile = Profile {
                         id: id.clone(),
+                        storage: storage.map(|mode| Storage {
+                            mode,
+                            keyring: None,
+                        }),
+                        site_isolation: Some(site_isolation),
+                        data: Default::default(),
+                        sign_in_checks: Default::default(),
                         tags,
                         browser: BrowserSpec {
                             headless: !headed,
@@ -851,6 +1055,9 @@ async fn main() -> Result<ExitCode> {
                         variables: Default::default(),
                     };
                     let saved = store.create(&profile)?;
+                    if let Some(warning) = weave_profiles::creation_warning(&profile, &saved) {
+                        eprintln!("warning: {warning}");
+                    }
                     eprintln!("created {}", store.root().join(&id).display());
                     println!("{}", serde_json::to_string_pretty(&saved)?);
                 }

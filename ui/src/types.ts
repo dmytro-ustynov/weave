@@ -184,7 +184,26 @@ export interface BrowsersView {
   installs: BrowserInstall[];
 }
 
+export interface StorageOptions {
+  os: string;
+  private: boolean;
+  shareable: boolean;
+  warning: string | null;
+}
+
+export type SignInResults = Record<string, { signedIn: boolean | null; checkedAt: string }>;
+
+export type RetentionCategory = 'cookies' | 'storage' | 'cache' | 'history';
+export interface RetentionRules {
+  keepSites?: string[];
+  afterRun?: Partial<Record<RetentionCategory, 'keep' | 'clear'>>;
+}
+
 export interface Profile {
+  data?: RetentionRules;
+  signInChecks?: Record<string, { url: string; target: Json }>;
+  storage?: { mode: 'private' | 'shareable'; keyring?: string };
+  siteIsolation?: boolean;
   id: string;
   tags?: string[];
   browser?: { engine?: string; executable?: string; version?: string; headless?: boolean };
@@ -257,6 +276,7 @@ export interface AppInfo {
   dataDir: string | null;
   outDir: string;
   version: string;
+  build: string;
 }
 
 /** One open editor tab as remembered between launches. */
@@ -311,7 +331,7 @@ export interface ScenarioOverview {
   schedules: { name: string; enabled: boolean; when: string }[];
 }
 
-export type ApiScope = 'read' | 'run' | 'write' | 'admin';
+export type ApiScope = 'read' | 'run' | 'write' | 'profileAdmin' | 'admin';
 
 /** An API key as listed; the key itself is shown only when it is made. */
 export interface ApiKeyInfo {
@@ -321,4 +341,49 @@ export interface ApiKeyInfo {
   /** Unix seconds. */
   created: number;
   lastUsed?: number | null;
+}
+
+export interface ProfileReport {
+  id: string;
+  categoryBytes: Record<'cookies' | 'storage' | 'cache' | 'history' | 'logins' | 'settings', number>;
+  totalBytes: number;
+  visits: number;
+  cookieCount: number;
+  savedLogins: number | null;
+  autofill: number | null;
+  sites: Record<string, SiteData>;
+  warnings: string[];
+}
+
+export interface SiteData {
+  cookieCount: number;
+  cookies: { name: string; secure: boolean; httpOnly: boolean; expiresAt: string | null }[];
+  earliestExpiry: string | null;
+  latestExpiry: string | null;
+  storageBytes: number;
+  visits: number;
+  lastVisit: string | null;
+  checks: Record<string, SignInResults[string] | null>;
+}
+
+export type CleanCategory = RetentionCategory | 'logins' | 'autofill' | 'permissions';
+export interface CleanSpec {
+  previewToken?: string;
+  categories: CleanCategory[];
+  sites: string[];
+  exceptSites: string[];
+  overrideKeepSites: boolean;
+  confirm: boolean;
+  confirmOverride: boolean;
+}
+export interface CleanReport {
+  previewToken?: string;
+  preview: boolean;
+  categories: CleanCategory[];
+  applied: CleanCategory[];
+  skipped: CleanCategory[];
+  sites: string[];
+  protectedSites: string[];
+  overrideKeepSites: boolean;
+  warnings: string[];
 }

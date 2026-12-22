@@ -1,4 +1,4 @@
-import type { ApiKeyInfo, ApiScope, AppInfo, Json, PickResult, TargetTest, FileEntry, FileRoot, ScenarioOverview, UiState, BrowserInstall, BrowsersView, Schedule, ScheduleInfo, DebugView, FingerprintPreset, Issue, JobPreview, Profile, Recorded, RunRecord, SystemInfo, Scenario, ScenarioSummary, Step, StepType } from './types';
+import type { CleanSpec, CleanReport, ProfileReport, SignInResults, StorageOptions, ApiKeyInfo, ApiScope, AppInfo, Json, PickResult, TargetTest, FileEntry, FileRoot, ScenarioOverview, UiState, BrowserInstall, BrowsersView, Schedule, ScheduleInfo, DebugView, FingerprintPreset, Issue, JobPreview, Profile, Recorded, RunRecord, SystemInfo, Scenario, ScenarioSummary, Step, StepType } from './types';
 
 /** Base URL of the Weave API. Same origin when served by `weave serve` or the desktop app. */
 const BASE = '/api/v1';
@@ -76,6 +76,30 @@ export const api = {
   runPreviews: (id: string) => call<JobPreview[]>('GET', `/runs/${id}/previews`),
   system: () => call<SystemInfo>('GET', '/system'),
   setMaxBrowsers: (maxBrowsers: number | null) => call<SystemInfo>('PUT', '/system', { maxBrowsers }),
+  cleanProfile: (id: string, spec: CleanSpec) => call<CleanReport>('POST', '/profiles/' + encodeURIComponent(id) + '/clean', spec),
+  inspectProfile: (id: string) => call<ProfileReport>('GET', '/profiles/' + encodeURIComponent(id) + '/inspect'),
+  openLogin: (id: string) => call<{ id: string }>('POST', '/profiles/' + encodeURIComponent(id) + '/signin'),
+  signInResults: (id: string) => call<SignInResults>('GET', '/profiles/' + encodeURIComponent(id) + '/check-signin'),
+  checkSignIn: (id: string, name?: string) =>
+    call<SignInResults>('POST', '/profiles/' + encodeURIComponent(id) + '/check-signin', { name }),
+  profileSchema: () => call<object>('GET', '/schema/profile'),
+  // Keep the raw JSON until the editor can parse 64-bit fingerprint seeds losslessly.
+  profileText: async (id: string) => {
+    const res = await authFetch(BASE + '/profiles/' + encodeURIComponent(id));
+    if (!res.ok) throw new Error((await res.json()).error ?? res.statusText);
+    return res.text();
+  },
+  updateProfile: async (id: string, body: string, confirmStorage: boolean, confirmFingerprint: boolean) => {
+    const params = new URLSearchParams({ confirmStorage: String(confirmStorage), confirmFingerprint: String(confirmFingerprint) });
+    const res = await authFetch(BASE + '/profiles/' + encodeURIComponent(id) + '?' + params, {
+      method: 'PATCH', headers: { 'content-type': 'application/json' }, body,
+    });
+    if (!res.ok) throw new Error((await res.json()).error ?? res.statusText);
+    return res.json() as Promise<Profile>;
+  },
+  profileStorage: () => call<StorageOptions>('GET', '/profile-storage'),
+  setSiteIsolation: (id: string, siteIsolation: boolean) =>
+    call<Profile>('PUT', `/profiles/${encodeURIComponent(id)}/site-isolation`, { siteIsolation }),
   listProfiles: () => call<Profile[]>('GET', '/profiles'),
   browsers: () => call<BrowsersView>('GET', '/browsers'),
   installBrowser: (version: string) => call<BrowserInstall>('POST', '/browsers', { version }),
@@ -96,6 +120,8 @@ export const api = {
   fingerprints: () => call<FingerprintPreset[]>('GET', '/fingerprints'),
 
   openSession: (body: { profile?: string; headed?: boolean; url?: string }) => call<{ id: string }>('POST', '/sessions', body),
+  closeSessionOnExit: (id: string) =>
+    authFetch(BASE + '/sessions/' + id, { method: 'DELETE', keepalive: true }).catch(() => undefined),
   closeSession: (id: string) => call<void>('DELETE', `/sessions/${id}`),
   sessionStep: (id: string, step: Partial<Step>) => call<{ ok: boolean; error?: string }>('POST', `/sessions/${id}/steps`, step),
   recordStart: (id: string) => call<Recorded>('POST', `/sessions/${id}/record`),
@@ -106,13 +132,15 @@ export const api = {
   pickStop: (id: string) => call<void>('DELETE', `/sessions/${id}/pick`),
   testTarget: (id: string, target: Json) => call<TargetTest>('POST', `/sessions/${id}/test-target`, { target }),
 
-  debugStart: (body: { scenarioJson: Scenario; inputs: Record<string, unknown>; profile?: string; headed?: boolean }) =>
+  debugStart: (body: { scenario?: string; scenarioJson: Scenario; inputs: Record<string, unknown>; profile?: string; headed?: boolean }) =>
     call<DebugView>('POST', '/debug', body),
   debugCommand: (id: string, command: 'step' | 'continue' | 'goto', body: { scenarioJson?: Scenario; breakpoints?: string[]; step?: string }) =>
     call<DebugView>('POST', `/debug/${id}/${command}`, body),
   debugStop: (id: string) => call<void>('DELETE', `/debug/${id}`),
 
   appInfo: () => call<AppInfo>('GET', '/app/info'),
+  settings: () => call<{ allowedFolders: string[]; allowHostFiles: boolean }>('GET', '/app/settings'),
+  saveSettings: (allowedFolders: string[]) => call<void>('PUT', '/app/settings', { allowedFolders }),
   uiState: () => call<UiState | null>('GET', '/app/state'),
   saveUiState: (s: UiState) => call<void>('PUT', '/app/state', s),
   uiReady: () => call<void>('POST', '/app/ready'),

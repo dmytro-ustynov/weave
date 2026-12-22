@@ -3868,6 +3868,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "psl"
+version = "2.1.282"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bf7811e8f288c4e51712d00e1955e7eae0088155411f0c546bef88d11d00485"
+dependencies = [
+ "psl-types",
+]
+
+[[package]]
+name = "psl-types"
+version = "2.0.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
+
+[[package]]
 name = "ptr_meta"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6584,7 +6599,7 @@ dependencies = [
 
 [[package]]
 name = "weave-browser"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "base64 0.22.1",
  "chromey",
@@ -6596,12 +6611,13 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "weave-schema",
  "zip 2.6.1",
 ]
 
 [[package]]
 name = "weave-cli"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -6621,7 +6637,7 @@ dependencies = [
 
 [[package]]
 name = "weave-desktop"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "axum",
  "tauri",
@@ -6636,7 +6652,7 @@ dependencies = [
 
 [[package]]
 name = "weave-exec"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "async-imap",
  "base64 0.22.1",
@@ -6645,10 +6661,13 @@ dependencies = [
  "csv",
  "futures",
  "glob",
+ "hashlink",
  "hmac",
  "jsonwebtoken",
+ "libsqlite3-sys",
  "mail-parser",
  "md-5",
+ "percent-encoding",
  "regex",
  "reqwest",
  "rmcp",
@@ -6665,24 +6684,36 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "walkdir",
  "weave-browser",
  "weave-schema",
 ]
 
 [[package]]
 name = "weave-profiles"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
+ "chrono",
+ "futures-util",
+ "psl",
+ "rustix",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
  "weave-browser",
  "weave-schema",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "weave-sched"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "futures",
  "serde",
@@ -6699,7 +6730,7 @@ dependencies = [
 
 [[package]]
 name = "weave-schema"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -6710,7 +6741,7 @@ dependencies = [
 
 [[package]]
 name = "weave-server"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "axum",
  "base64 0.22.1",

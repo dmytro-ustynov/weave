@@ -6,6 +6,8 @@ export default defineConfig({
   plugins: [react()],
   server: {
     proxy: { '/api': 'http://127.0.0.1:7878' },
+    // Help bundles the guide from docs/guide.
+    fs: { allow: ['.', '../docs/guide'] },
   },
   build: { outDir: 'dist', emptyOutDir: true },
 });

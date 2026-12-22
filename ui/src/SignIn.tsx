@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { AUTH_EVENT, api, getApiKey, setApiKey } from './api';
+import { Brand } from './Logo';
 
 /**
  * Shows the app once the server lets this browser in. When `weave serve`
@@ -46,7 +47,7 @@ export function SignInGate({ children }: { children: ReactNode }) {
           void submit();
         }}
       >
-        <div className="brand">Weave</div>
+        <Brand />
         <p>This Weave server needs an API key.</p>
         <label className="field">
           <span>API key or token</span>

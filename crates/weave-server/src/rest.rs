@@ -33,7 +33,12 @@ impl IntoResponse for AppError {
                 let status = match e {
                     P::NotFound(_) => StatusCode::NOT_FOUND,
                     P::Exists(_) | P::Locked(..) => StatusCode::CONFLICT,
-                    P::BadId(_)
+                    P::CleanDenied | P::WriteDenied | P::RetentionDenied | P::RestrictedEdit => {
+                        StatusCode::FORBIDDEN
+                    }
+                    P::Edit(_)
+                    | P::Storage(_)
+                    | P::BadId(_)
                     | P::Manifest { .. }
                     | P::Preset(_)
                     | P::Secret(_)
@@ -58,7 +63,13 @@ pub fn router(app: App) -> Router {
     let api = Router::new()
         .route(
             "/health",
-            get(|| async { Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") })) }),
+            get(|| async {
+                Json(json!({
+                    "ok": true,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "build": crate::BUILD,
+                }))
+            }),
         )
         .route(
             "/openapi.json",
@@ -66,6 +77,7 @@ pub fn router(app: App) -> Router {
         )
         .route("/schema/{kind}", get(schema))
         .route("/steps", get(step_types))
+        .route("/steps/{type}", get(step_help))
         .route("/scenarios", get(list_scenarios))
         .route(
             // Names can contain folders: /scenarios/shop/login.
@@ -84,7 +96,22 @@ pub fn router(app: App) -> Router {
         .route("/system", get(system).put(put_system))
         .route("/events", get(events))
         .route("/profiles", get(list_profiles).post(create_profile))
-        .route("/profiles/{id}", get(get_profile))
+        .route("/profiles/{id}/clean", post(clean_profile))
+        .route("/profiles/{id}/inspect", get(inspect_profile))
+        .route("/profiles/{id}/signin", post(open_login))
+        .route(
+            "/profiles/{id}/check-signin",
+            get(sign_in_results).post(check_sign_in),
+        )
+        .route("/profiles/{id}", get(get_profile).patch(update_profile))
+        .route(
+            "/profiles/{id}/site-isolation",
+            axum::routing::put(set_site_isolation),
+        )
+        .route(
+            "/profile-storage",
+            get(|| async { Json(weave_profiles::StorageOptions::detect()) }),
+        )
         .route("/fingerprints", get(list_fingerprints))
         .route("/schedules", get(list_schedules))
         .route(
@@ -93,6 +120,7 @@ pub fn router(app: App) -> Router {
         )
         .route("/schedules/{name}/run", post(run_schedule))
         .route("/app/info", get(app_info))
+        .route("/app/settings", get(get_settings).put(put_settings))
         .route("/app/state", get(get_ui_state).put(put_ui_state))
         .route("/app/ready", post(ui_ready))
         .route("/app/quit", post(quit_app))
@@ -161,6 +189,10 @@ async fn schema(Path(kind): Path<String>) -> Result<Response, AppError> {
         _ => return Err(AppError::NotFound(format!("schema '{kind}'"))),
     };
     Ok(([(header::CONTENT_TYPE, "application/schema+json")], text).into_response())
+}
+
+async fn step_help(Path(kind): Path<String>) -> ApiResult<crate::step_help::StepHelp> {
+    Ok(Json(crate::step_help::lookup(&kind)?))
 }
 
 async fn step_types() -> Json<Value> {
@@ -418,7 +450,24 @@ async fn app_info(State(app): State<App>) -> Json<Value> {
         "dataDir": app.config().data_dir,
         "outDir": app.config().out_dir,
         "version": env!("CARGO_PKG_VERSION"),
+        "build": crate::BUILD,
     }))
+}
+
+async fn get_settings(State(app): State<App>) -> ApiResult<Value> {
+    let cfg = app.config();
+    let settings = crate::settings::Settings::load(cfg.settings_path.as_deref())?;
+    Ok(Json(
+        json!({"allowedFolders": settings.allowed_folders, "allowHostFiles": cfg.allow_host_files}),
+    ))
+}
+
+async fn put_settings(
+    State(app): State<App>,
+    Json(settings): Json<crate::settings::Settings>,
+) -> Result<StatusCode, AppError> {
+    settings.save(app.config().settings_path.as_deref()).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn get_ui_state(State(app): State<App>) -> ApiResult<Value> {
@@ -583,15 +632,111 @@ async fn list_profiles(State(app): State<App>) -> ApiResult<Vec<Profile>> {
     Ok(Json(app.list_profiles()?))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct ConfirmChanges {
+    confirm_storage: bool,
+    confirm_fingerprint: bool,
+}
+
+async fn update_profile(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    grant: Option<axum::Extension<crate::auth::Grant>>,
+    Query(confirm): Query<ConfirmChanges>,
+    Json(patch): Json<Value>,
+) -> ApiResult<Value> {
+    // The unsecured local router has no auth middleware.
+    let grant = grant.map(|g| g.0).unwrap_or_else(crate::auth::Grant::full);
+    Ok(Json(app.edit_profile_for(
+        &id,
+        patch,
+        &grant,
+        weave_profiles::EditOptions {
+            admin: grant.allows(crate::auth::Scope::Admin),
+            confirm_storage: confirm.confirm_storage,
+            confirm_fingerprint: confirm.confirm_fingerprint,
+            ..Default::default()
+        },
+    )?))
+}
+
+async fn open_login(State(app): State<App>, Path(id): Path<String>) -> ApiResult<Value> {
+    Ok(Json(app.open_profile_for_login(id).await?))
+}
+
+async fn sign_in_results(
+    State(app): State<App>,
+    Path(id): Path<String>,
+) -> ApiResult<weave_profiles::CheckResults> {
+    Ok(Json(app.sign_in_results(&id)?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckSelection {
+    name: Option<String>,
+}
+
+async fn check_sign_in(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    selection: Option<Json<CheckSelection>>,
+) -> ApiResult<weave_profiles::CheckResults> {
+    let name = selection.and_then(|Json(s)| s.name);
+    Ok(Json(app.check_profile_signin(&id, name.as_deref()).await?))
+}
+
+async fn clean_profile(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    grant: Option<axum::Extension<crate::auth::Grant>>,
+    Json(spec): Json<weave_schema::profile::CleanSpec>,
+) -> ApiResult<weave_profiles::CleanReport> {
+    let grant = grant.map(|g| g.0).unwrap_or_else(crate::auth::Grant::full);
+    Ok(Json(app.clean_profile(&id, spec, &grant).await?))
+}
+
+async fn inspect_profile(
+    State(app): State<App>,
+    Path(id): Path<String>,
+) -> ApiResult<weave_profiles::ProfileReport> {
+    Ok(Json(app.inspect_profile(&id).await?))
+}
+
 async fn get_profile(State(app): State<App>, Path(id): Path<String>) -> ApiResult<Profile> {
     Ok(Json(app.get_profile(&id)?))
 }
 
 async fn create_profile(
     State(app): State<App>,
+    grant: Option<axum::Extension<crate::auth::Grant>>,
     Json(p): Json<Profile>,
-) -> Result<(StatusCode, Json<Profile>), AppError> {
-    Ok((StatusCode::CREATED, Json(app.create_profile(p)?)))
+) -> Result<impl IntoResponse, AppError> {
+    let grant = grant.map(|g| g.0).unwrap_or_else(crate::auth::Grant::full);
+    let saved = app.create_profile_for(&p, &grant)?;
+    let mut response = (StatusCode::CREATED, Json(&saved)).into_response();
+    if let Some(warning) = weave_profiles::creation_warning(&p, &saved) {
+        response.headers_mut().insert(
+            "x-weave-warning",
+            axum::http::HeaderValue::from_static(warning),
+        );
+    }
+    Ok(response)
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SiteIsolation {
+    site_isolation: bool,
+}
+
+async fn set_site_isolation(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(change): Json<SiteIsolation>,
+) -> ApiResult<Profile> {
+    Ok(Json(app.set_site_isolation(&id, change.site_isolation)?))
 }
 
 async fn list_sessions(State(app): State<App>) -> Json<Vec<String>> {
@@ -687,7 +832,9 @@ async fn snapshot(State(app): State<App>, Path(id): Path<String>) -> ApiResult<V
 async fn close_session(
     State(app): State<App>,
     Path(id): Path<String>,
-) -> Result<StatusCode, AppError> {
-    app.close_session(&id).await?;
-    Ok(StatusCode::NO_CONTENT)
+) -> Result<Response, AppError> {
+    match app.close_session(&id).await? {
+        Some(checks) => Ok(Json(checks).into_response()),
+        None => Ok(StatusCode::NO_CONTENT.into_response()),
+    }
 }

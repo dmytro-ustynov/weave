@@ -58,6 +58,11 @@ Each run has a folder under **Run output** (`~/Weave/out/run-…`), with a
 pictures go there. Shared results (lists, CSV tables) go wherever their path
 points, often the **Data** folder.
 
+On macOS and Linux, new Weave output files are readable and writable
+only by their owner (`0600`). New directories use `0700`. Existing files
+and folders keep their permissions. On Windows, use a folder under your
+user profile so the results inherit your personal access controls.
+
 List a scenario's result files under **outputs** (side panel with nothing
 selected); the sidebar then shows them under the scenario with row counts.
 

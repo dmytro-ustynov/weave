@@ -1,4 +1,17 @@
-# Weave
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/weave-logo.svg">
+    <img src="assets/brand/weave-logo-on-light.svg" alt="Weave" width="320">
+  </picture>
+</h1>
+
+<p align="center"><b>Open-source browser automation.</b> Build it visually, keep it as plain JSON,<br>
+run it in parallel in real Chrome, and let AI agents write and drive it.</p>
+
+<p align="center">
+  <a href="docs/media/weave-demo.mp4"><img src="docs/media/weave-loop.gif" alt="Weave: record steps, edit the graph, run 50 jobs in parallel" width="900"></a><br>
+  <a href="docs/media/weave-demo.mp4"><b>▶ Watch the 70-second demo</b></a> (with sound)
+</p>
 
 Open-format browser automation in Rust. Scenarios are plain JSON files with a
 published JSON Schema, so they can be shared, reviewed in git, and written by
@@ -6,6 +19,11 @@ people or AI agents. Browsers are real Chrome/Chromium driven over the
 DevTools Protocol.
 
 New to Weave? Start with the [how-to guide](docs/guide/README.md).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/editor-dark.png">
+  <img src="docs/media/editor-light.png" alt="The Weave editor with a scenario graph: a loop over products, a price check and two result tables">
+</picture>
 
 ## Status
 
@@ -25,7 +43,7 @@ Foundations phase. Working today:
 - `weave-server`: REST API and MCP server over one service layer: scenarios,
   background runs, profiles, and live browser sessions an agent can drive step
   by step
-- `weave` CLI: `validate`, `schema`, `run`, `batch`, `profile create|list|show`,
+- `weave` CLI: `validate`, `schema`, `run`, `batch`, `profile create|list|show|set-site-isolation`,
   `serve`, `mcp`
 - Visual editor (`ui/`, React + React Flow): scenario graph with drag-to-connect,
   step palette, property panel, JSON view, live validation, run dialog with
@@ -258,9 +276,9 @@ an object says how else to find the element:
   a scenario keeps working after one selector breaks.
 - `nth` picks among several matches: 0 is the first, -1 the last.
 - `frame` is a target for the `<iframe>` to look in; frames nest
-  (`"frame": {"css": "iframe.inner", "frame": "#outer"}`). Cross-origin
-  frames work: Weave turns off Chrome's site isolation so every frame lives
-  in the page's process (pages cannot see this).
+  (`"frame": {"css": "iframe.inner", "frame": "#outer"}`). Chrome can
+  isolate a cross-site frame in another process. Weave reports the
+  [siteIsolation setting](#profiles) when it cannot reach that frame.
 - CSS selectors also look inside open shadow roots when the page has no
   match, and `host >>> inner` finds `inner` in the shadow root of `host`.
 - `{{templates}}` work inside targets.
@@ -321,10 +339,27 @@ Only tested against a stand-in service so far.
 `ext.script` runs JavaScript inside Weave (QuickJS), so it works without a
 page: read a folder of exports, merge CSVs, keep running totals, prepare
 data for the next steps. Changes to `vars` and a returned object become
-variables. Relative paths are in the run's output folder; absolute and `~/`
-paths work too. `file` loads the script from a `.js` file instead of
-`script` (both script steps): it is looked up next to the scenario first,
-then in the scenarios folder.
+variables. Relative paths start in the job's output folder. Both script
+steps also accept `file` in place of `script` and look next to the saved
+scenario first, then in the output folder.
+
+By default, scenario file operations can use the job's output folder,
+the saved scenario's own folder and **Data** (`--data-dir`, default
+`data` for the CLI). Live sessions and inline scenarios have only their
+own output folder and Data. Absolute paths and `~/` work inside these
+folders. Named `flow.call` targets are looked up in the scenarios tree.
+An explicit JSON path must be inside an allowed folder.
+
+**Settings → Folders scenarios may use** grants read and write access to
+additional folders for all workspaces running as the same OS user. The
+list lives in `~/.weave/settings.json`. Admin access is required to view
+or change it through the API. Changes apply to new runs and subsequent
+live steps. For the example below, allow `/data/exports` and `/archive`.
+
+Use `--allow-host-files` or `WEAVE_ALLOW_HOST_FILES=1` only for trusted
+scenarios. It lifts file restrictions for the whole instance. The file
+checks apply to paths handled by Weave. Programs launched with
+`--allow-exec` have the OS user's permissions.
 
 ```js
 const files = fs.list('/data/exports', '*.csv');          // name, path, size, modified, dir
@@ -499,6 +534,17 @@ script in the panel. **Files** switches to the plain folder view.
 
 ### Files, data and results
 
+On macOS and Linux, Weave creates output and profile directories with
+owner-only access (`0700`) and files with owner read and write access
+(`0600`). This includes new scenario outputs in Data, scenario folders
+and folders granted through Settings. Upgrading leaves existing permissions
+unchanged. Chromium manages the files inside its private user-data folder.
+Programs launched with `--allow-exec` manage their own permissions.
+
+On Windows, files inherit access controls from their parent folder. Keep
+the workspace under your Windows user profile and check the permissions of
+any shared folders you grant to scenarios.
+
 The sidebar shows three folders as trees: **Scenarios** (scenarios with their
 scripts and data), **Data** (`~/Weave/data` in the desktop app, `--data-dir`
 for `weave serve`; a good place for result CSVs) and **Run output** (what each
@@ -558,6 +604,33 @@ weave run examples/whoami.scenario.json -p kyiv     # shows what pages see
 
 Profiles live in `./profiles` (change with `--profiles-dir` or `WEAVE_PROFILES`).
 Cookies and storage persist between runs in `profiles/<id>/user-data/`.
+
+Choose login storage when creating a profile in the Profiles page, with
+`weave profile create shop --storage private`, or with `"storage":{"mode":"private"}`
+in REST or MCP. Private is the default on macOS and Windows and requests
+the system credential store. Windows only offers Private. On Linux, Weave
+uses `dbus-send` to detect a running Secret Service or KWallet 5/6 and
+records the selected keyring. If detection fails, new profiles default to
+Shareable with a warning. Request Private explicitly to fail instead.
+A private profile needs its original keyring to reopen.
+
+**Treat a Shareable folder like a password.** Anyone with a copy may be
+able to use its signed-in accounts. Storage mode is fixed at creation.
+Older profiles keep their original launch flags and appear as Legacy.
+
+New profiles enable `siteIsolation` by default. If an automation needs to
+reach into a cross-site iframe, turn isolation off only for trusted sites.
+Use `--site-isolation false` at creation or run
+`weave profile set-site-isolation shop false` while the profile is idle.
+Use `true` to restore protection. Temporary sessions retain their previous
+behavior.
+
+While a profile is in use, Weave holds an OS lock on `profiles/<id>/.lock`.
+The JSON record identifies the process, PID, run or session ID, scenario,
+client source and start time. If another client tries to use the profile,
+the error identifies the current holder. Close that session or stop the
+run to release the profile. After a crash, retrying automatically reclaims
+a lock with a confirmed dead PID, including old PID-only locks.
 
 ### Pinned browser versions
 
@@ -669,11 +742,19 @@ they run:
 weave serve --scenarios-dir scenarios --out out          # http://127.0.0.1:7878
 ```
 
+`weave --version` and the MCP handshake show the workspace version followed
+by `+` and the Git description. The tag in that description is the nearest
+release tag and can be older than the workspace version. REST exposes
+`version` and `build` separately in `/api/v1/health` and `/api/v1/app/info`.
+Builds without Git metadata report `unknown` for the revision.
+
 | Method and path | What it does |
 | --- | --- |
-| `GET /api/v1/health` | Liveness and version |
+| `GET /api/v1/health` | Liveness, version and build identifier |
 | `GET /api/v1/openapi.json` | OpenAPI 3.1 description of every call, for client generators and Swagger UI |
 | `GET / POST /api/v1/keys`, `DELETE /api/v1/keys/{id}` | API keys (admin scope); POST `{"name": "...", "scopes": ["read", "run"]}` shows the key once |
+| `GET /api/v1/steps` | Step catalogue |
+| `GET /api/v1/steps/{type}` | Help and an example for one step, such as `page.evaluate` |
 | `GET /api/v1/schema/scenario` | JSON Schema (also `/schema/profile`) |
 | `GET /api/v1/scenarios` | List `scenarios/*.scenario.json` |
 | `GET / PUT / DELETE /api/v1/scenarios/{name}` | Read, validate and save, delete; `name` may contain folders (`shop/login`) |
@@ -687,6 +768,8 @@ weave serve --scenarios-dir scenarios --out out          # http://127.0.0.1:7878
 | `GET / PUT /api/v1/system` | Free memory, CPU, browsers in use; set `maxBrowsers` |
 | `GET /api/v1/events?run=<id>&steps=false` | Server-sent events: `run` (started, changed, finished) and `step` |
 | `GET / POST /api/v1/profiles`, `GET /api/v1/profiles/{id}` | Profiles |
+| `GET /api/v1/profile-storage` | Available storage modes and fallback warning. Profile creation returns any fallback warning in `X-Weave-Warning`. |
+| `PUT /api/v1/profiles/{id}/site-isolation` | Admin only. Send `{"siteIsolation":true}` or `{"siteIsolation":false}`. |
 | `POST /api/v1/sessions` | Open a live browser: `{"url": "...", "profile": "kyiv", "headed": true}` |
 | `POST /api/v1/sessions/{id}/steps` | Run one step, get variables plus a page snapshot |
 | `GET / DELETE /api/v1/sessions/{id}` | Snapshot, close |
@@ -753,10 +836,29 @@ can use it.
 
 ## MCP server (AI agents)
 
-Every REST capability is also an MCP tool, so an agent can build a
-scenario, run it and read the results:
+Call `get_capabilities` first with a key that has `read` access. Trust
+the running instance over web documentation. It reports `version`,
+`buildCommit`, `schemaVersion`, `documentationVersion` and `serverMode`
+(`desktop`, `serve` or `stdio-standalone`). The workspace folders are in
+`directories`. Only admins see additional Settings grants in
+`directories.allowedFolders`.
 
-- Scenarios: `get_scenario_schema`, `list_step_types`, `list_scenarios`,
+Check both `features` and your effective `scopes`. For example, `exec`
+reports whether the server allows programs in scenarios. Starting a run
+still requires `run` access. `hostFiles` means unrestricted host file
+access. `outputs` and `flowLoop` indicate scenario support. `liveProgress`
+is currently false. `profileManagement` covers profile editing, inspection,
+manual sign-in, sign-in checks and manual cleanup. Use `tools/list` to see
+which tools your key can call. Automatic after-run cleanup is inactive.
+
+Use `list_step_types` to find a step, then call `get_step_help` with
+`{"type":"page.evaluate"}` or another exact step type. The response
+covers parameter types, where the step runs, where results go, whether
+`timeoutMs` applies and a JSON example. Replace the example’s step IDs
+and outgoing edges to fit your scenario. Read `weave://steps` for the
+full catalogue with the same details.
+
+- Scenarios: `get_scenario_schema`, `list_step_types`, `get_step_help`, `list_scenarios`,
   `get_scenario`, `scenario_overview`, `write_scenario`, `delete_scenario`,
   `validate_scenario`.
 - Runs: `run_scenario`, `get_run`, `list_runs`, `cancel_run`, `control_run`,
@@ -766,7 +868,8 @@ scenario, run it and read the results:
   `close_session`, `debug_start`, `debug_step`, `debug_continue`,
   `debug_goto`, `debug_state`.
 - Profiles, schedules, browsers and secrets: `list_profiles`, `get_profile`,
-  `get_profile_schema`, `create_profile`, `list_fingerprint_presets`,
+  `get_profile_schema`, `create_profile`, `update_profile`, `inspect_profile`,
+  `open_profile_for_login`, `check_profile_signin`, `clean_profile`, `list_fingerprint_presets`,
   `list_schedules`, `get_schedule`, `write_schedule`, `delete_schedule`,
   `run_schedule_now`, `list_browsers`, `install_browser`, `remove_browser`,
   `list_secret_names`, `set_secret`, `delete_secret`.
@@ -777,6 +880,12 @@ its output schema. With a key, an agent sees only the tools its scopes
 allow. Resources: `weave://schema/scenario`, `weave://schema/profile`,
 `weave://steps`, `weave://scenarios/{name}`, `weave://runs/{id}`,
 `weave://runs/{id}/log` and `weave://files/{root}/{path}`.
+
+The guide ships with the binary. Read `weave://docs/guide/README.md` for
+the index or open a page such as `weave://docs/guide/04-targets.md`.
+Builds that include the optional agent skill also provide
+`weave://docs/skill` and the `weave-workflow` prompt. These resources and
+the prompt require the `read` scope.
 
 An agent can open a live session, try steps while reading the page snapshot
 (which lists clickable elements with CSS selectors), then save what worked with

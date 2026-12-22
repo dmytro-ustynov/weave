@@ -8,13 +8,36 @@
 //!     .lock          present while a run uses the profile
 //! ```
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+mod clean;
+pub use clean::CleanReport;
+mod inspect;
+pub use inspect::ProfileReport;
+mod signin;
+pub use signin::{CheckResult, CheckResults};
+mod edit;
+mod retention;
+pub use edit::EditOptions;
+mod lock;
+mod storage;
+pub use storage::StorageOptions;
+
+/// Callers surface the fallback without changing the manifest response shape.
+pub fn creation_warning(requested: &Profile, saved: &Profile) -> Option<&'static str> {
+    (requested.storage.is_none()
+        && saved
+            .storage
+            .as_ref()
+            .is_some_and(|s| s.mode == weave_schema::profile::StorageMode::Shareable))
+    .then_some(storage::NO_KEYRING)
+}
+
+use std::fs;
 use std::path::{Path, PathBuf};
 
+pub use lock::{Holder, LockContext, Process, ProfileLock};
 use weave_browser::{LaunchOptions, Spoof};
-use weave_schema::Profile;
 use weave_schema::fingerprint::stable_hash;
+use weave_schema::{Profile, private_fs};
 
 const MANIFEST: &str = "profile.json";
 const USER_DATA: &str = "user-data";
@@ -22,12 +45,26 @@ const LOCK: &str = ".lock";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProfileError {
+    #[error("{0}")]
+    Edit(String),
+    #[error(
+        "Only administrators outside MCP may change storage, site isolation or the browser executable"
+    )]
+    RestrictedEdit,
+    #[error("Changing keepSites, cookies or storage retention requires profileAdmin")]
+    RetentionDenied,
+    #[error("Changing cache, history or other profile settings requires write")]
+    WriteDenied,
+    #[error("Cleaning these categories or overriding keepSites requires profileAdmin")]
+    CleanDenied,
+    #[error("{0}")]
+    Storage(&'static str),
     #[error("profile '{0}' not found")]
     NotFound(String),
     #[error("profile '{0}' already exists")]
     Exists(String),
-    #[error("profile '{0}' is in use by another run (remove {1} if that run crashed)")]
-    Locked(String, PathBuf),
+    #[error("profile '{0}' {1}")]
+    Locked(String, String),
     #[error("invalid profile id '{0}': use letters, digits, '-' and '_'")]
     BadId(String),
     #[error("profile '{0}': {1}")]
@@ -104,13 +141,24 @@ impl ProfileStore {
     /// random seed, so the manifest shows exactly what sites will see and
     /// stays the same machine for the life of the profile.
     pub fn create(&self, profile: &Profile) -> Result<Profile> {
+        self.create_with_access(profile, true)
+    }
+
+    pub fn create_with_access(&self, profile: &Profile, profile_admin: bool) -> Result<Profile> {
+        if !profile_admin && retention::protected_changed(&Default::default(), &profile.data) {
+            return Err(ProfileError::RetentionDenied);
+        }
         let dir = self.dir(&profile.id)?;
         if dir.join(MANIFEST).exists() {
             return Err(ProfileError::Exists(profile.id.clone()));
         }
+        signin::validate(profile)?;
         let mut profile = profile.clone();
+        retention::normalize(&mut profile.data)?;
+        profile.storage = Some(StorageOptions::detect().resolve(profile.storage)?);
+        profile.site_isolation.get_or_insert(true);
         profile.fingerprint = profile.fingerprint.resolve(random_seed())?;
-        fs::create_dir_all(dir.join(USER_DATA))?;
+        private_fs::create_dir_all(dir.join(USER_DATA))?;
         self.save(&profile)?;
         Ok(profile)
     }
@@ -118,9 +166,9 @@ impl ProfileStore {
     /// Overwrite the manifest of an existing or new profile.
     pub fn save(&self, profile: &Profile) -> Result<()> {
         let dir = self.dir(&profile.id)?;
-        fs::create_dir_all(&dir)?;
+        private_fs::create_dir_all(&dir)?;
         let json = serde_json::to_string_pretty(profile).expect("profile serialises");
-        fs::write(dir.join(MANIFEST), json + "\n")?;
+        private_fs::write(dir.join(MANIFEST), json + "\n")?;
         Ok(())
     }
 
@@ -164,24 +212,37 @@ impl ProfileStore {
             .collect())
     }
 
-    /// Take the profile for one run. Chromium also locks its user-data
-    /// directory, but failing early here gives a clear message.
-    pub fn lock(&self, id: &str) -> Result<ProfileLock> {
-        let dir = self.dir(id)?;
-        if !dir.join(MANIFEST).exists() {
-            return Err(ProfileError::NotFound(id.to_owned()));
-        }
-        let path = dir.join(LOCK);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut f) => {
-                let _ = writeln!(f, "{}", std::process::id());
-                Ok(ProfileLock { path })
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                Err(ProfileError::Locked(id.to_owned(), path))
-            }
-            Err(e) => Err(e.into()),
-        }
+    /// Change just isolation while the profile is idle. Replace the manifest
+    /// atomically so concurrent readers never see a partial document.
+    pub fn set_site_isolation(
+        &self,
+        id: &str,
+        enabled: bool,
+        context: LockContext,
+    ) -> Result<Profile> {
+        self.update(
+            id,
+            serde_json::json!({"siteIsolation":enabled}),
+            context,
+            EditOptions {
+                admin: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn replace_manifest(&self, profile: &Profile) -> Result<()> {
+        use std::io::Write;
+        let dir = self.dir(&profile.id)?;
+        let path = dir.join(MANIFEST);
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        let json = serde_json::to_string_pretty(&profile).expect("profile serialises");
+        writeln!(tmp, "{json}")?;
+        #[cfg(unix)]
+        tmp.as_file()
+            .set_permissions(private_fs::replacement_permissions(&path)?)?;
+        tmp.persist(path).map_err(|e| e.error)?;
+        Ok(())
     }
 
     /// Browser launch settings for a profile.
@@ -198,6 +259,12 @@ impl ProfileStore {
                 ),
                 (None, exe) => exe.as_ref().map(PathBuf::from),
             },
+            site_isolation: profile.site_isolation.unwrap_or(false),
+            storage: profile
+                .storage
+                .clone()
+                .map(|s| StorageOptions::detect().resolve(Some(s)))
+                .transpose()?,
             user_data_dir: Some(dir.join(USER_DATA)),
             headless: profile.browser.headless,
             proxy: profile.proxy.as_ref().map(|p| p.url.clone()),
@@ -250,18 +317,6 @@ fn random_seed() -> u64 {
     h.finish()
 }
 
-/// Held while a run uses a profile; released on drop.
-#[derive(Debug)]
-pub struct ProfileLock {
-    path: PathBuf,
-}
-
-impl Drop for ProfileLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,6 +325,10 @@ mod tests {
     fn profile(id: &str, tags: &[&str]) -> Profile {
         Profile {
             id: id.into(),
+            storage: None,
+            site_isolation: None,
+            data: Default::default(),
+            sign_in_checks: Default::default(),
             tags: tags.iter().map(|t| t.to_string()).collect(),
             browser: Default::default(),
             fingerprint: Fingerprint {
@@ -285,6 +344,31 @@ mod tests {
             proxy: None,
             variables: Default::default(),
         }
+    }
+
+    #[test]
+    fn legacy_edits_preserve_storage_and_respect_locks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(tmp.path());
+        store.save(&profile("legacy", &["shop"])).unwrap();
+        let mut old = store.load("legacy").unwrap();
+        let opts = store.launch_options(&old).unwrap();
+        assert!(!opts.site_isolation);
+        assert!(opts.storage.is_none());
+        let lock = store.lock("legacy").unwrap();
+        assert!(matches!(
+            store.set_site_isolation("legacy", true, LockContext::default()),
+            Err(ProfileError::Locked(..))
+        ));
+        drop(lock);
+        store
+            .set_site_isolation("legacy", true, LockContext::default())
+            .unwrap();
+        old.site_isolation = Some(true);
+        assert_eq!(store.load("legacy").unwrap(), old);
+        let opts = store.launch_options(&old).unwrap();
+        assert!(opts.site_isolation);
+        assert!(opts.storage.is_none());
     }
 
     #[test]
@@ -306,6 +390,30 @@ mod tests {
         assert!(tmp.path().join("a/user-data").is_dir());
         assert!(matches!(store.load("zz"), Err(ProfileError::NotFound(_))));
         assert!(matches!(store.load("../x"), Err(ProfileError::BadId(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_profile_and_lock_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("profiles");
+        let store = ProfileStore::new(&root);
+        store.create(&profile("a", &[])).unwrap();
+        let _lock = store.lock("a").unwrap();
+        for (name, mode) in [
+            ("", 0o700),
+            ("a", 0o700),
+            ("a/user-data", 0o700),
+            ("a/profile.json", 0o600),
+            ("a/.lock", 0o600),
+        ] {
+            assert_eq!(
+                root.join(name).metadata().unwrap().permissions().mode() & 0o777,
+                mode,
+                "{name}"
+            );
+        }
     }
 
     #[test]

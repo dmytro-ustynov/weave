@@ -20,7 +20,16 @@ fn newest(path: &Path) -> Option<SystemTime> {
 /// current UI.
 fn ensure_ui() {
     let ui = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ui");
-    let sources = ["src", "index.html", "package.json", "vite.config.ts"].map(|f| ui.join(f));
+    let sources = [
+        "src",
+        "public",
+        "index.html",
+        "package.json",
+        "package-lock.json",
+        "tsconfig.json",
+        "vite.config.ts",
+    ]
+    .map(|f| ui.join(f));
     for s in &sources {
         println!("cargo:rerun-if-changed={}", s.display());
     }
@@ -63,11 +72,24 @@ fn ensure_ui() {
             );
         }
     };
-    // A new package.json also needs fresh dependencies.
+    // A branch switch can leave npm's hidden lockfile newer than the
+    // checkout even when direct dependencies are missing or incompatible.
     let deps_stale =
         newest(&ui.join("node_modules/.package-lock.json")) < newest(&ui.join("package-lock.json"));
-    if !ui.join("node_modules").exists() || deps_stale {
-        run(&["ci", "--no-audit", "--no-fund"]);
+    if deps_stale
+        || !Command::new(npm)
+            .args(["ls", "--depth=0", "--include=dev"])
+            .current_dir(&ui)
+            .output()
+            .is_ok_and(|output| output.status.success())
+    {
+        run(&[
+            "ci",
+            "--include=dev",
+            "--prefer-offline",
+            "--no-audit",
+            "--no-fund",
+        ]);
     }
     run(&["run", "build"]);
 }

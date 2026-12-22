@@ -54,10 +54,7 @@ const BASE_ARGS: &[&str] = &[
     "--disable-default-apps",
     "--disable-dev-shm-usage",
     "--disable-extensions",
-    // Same-process iframes, so targets can reach into cross-origin frames
-    // (pages cannot tell; it only changes Chrome's process model).
-    "--disable-features=TranslateUI,IsolateOrigins,site-per-process",
-    "--disable-site-isolation-trials",
+    "--disable-features=TranslateUI",
     "--disable-hang-monitor",
     "--disable-ipc-flooding-protection",
     "--disable-popup-blocking",
@@ -67,10 +64,38 @@ const BASE_ARGS: &[&str] = &[
     "--force-color-profile=srgb",
     "--metrics-recording-only",
     "--no-first-run",
-    "--password-store=basic",
-    "--use-mock-keychain",
     "--disable-blink-features=AutomationControlled",
 ];
+
+fn launch_args(opts: &LaunchOptions) -> Vec<String> {
+    use weave_schema::profile::{Keyring, Storage, StorageMode};
+    let mut base = BASE_ARGS.to_vec();
+    if !opts.site_isolation {
+        base.extend([
+            "--disable-features=IsolateOrigins,site-per-process",
+            "--disable-site-isolation-trials",
+        ]);
+    }
+    match &opts.storage {
+        None
+        | Some(Storage {
+            mode: StorageMode::Shareable,
+            ..
+        }) => {
+            base.extend(["--password-store=basic", "--use-mock-keychain"]);
+        }
+        Some(storage) => {
+            if let Some(keyring) = storage.keyring {
+                base.push(match keyring {
+                    Keyring::Libsecret => "--password-store=gnome-libsecret",
+                    Keyring::Kwallet5 => "--password-store=kwallet5",
+                    Keyring::Kwallet6 => "--password-store=kwallet6",
+                });
+            }
+        }
+    }
+    merge_feature_args(&base, &opts.args)
+}
 
 fn proto(e: impl std::fmt::Display) -> DriverError {
     DriverError::Protocol(e.to_string())
@@ -124,6 +149,46 @@ fn installed_chrome() -> Option<std::path::PathBuf> {
 }
 
 impl ChromeDriver {
+    /// Keep cookie contents inside the browser adapter. Never broaden an
+    /// exact deletion to a shared or partitioned cookie.
+    pub async fn clear_matching_cookies(&self, selected: impl Fn(&str) -> bool) -> Result<bool> {
+        use chromey::cdp::browser_protocol::{
+            network::DeleteCookiesParams, storage::GetCookiesParams,
+        };
+        let cookies = self
+            .browser
+            .execute(GetCookiesParams::default())
+            .await
+            .map_err(proto)?
+            .result
+            .cookies;
+        let mut complete = true;
+        for cookie in cookies {
+            if !selected(&cookie.domain) {
+                continue;
+            }
+            if cookie.partition_key.is_some() || cookie.partition_key_opaque == Some(true) {
+                complete = false;
+                continue;
+            }
+            let mut delete = DeleteCookiesParams::new(cookie.name);
+            delete.domain = Some(cookie.domain);
+            delete.path = Some(cookie.path);
+            self.page.execute(delete).await.map_err(proto)?;
+        }
+        Ok(complete)
+    }
+
+    /// Has the user quit the browser or closed its last window?
+    pub async fn windows_closed(&mut self) -> bool {
+        self.handler.is_finished()
+            || self
+                .browser
+                .pages()
+                .await
+                .is_ok_and(|pages| pages.is_empty())
+    }
+
     pub async fn launch(mut opts: LaunchOptions) -> Result<Self> {
         let auto_tz = opts.timezone.as_deref() == Some(crate::geo::AUTO);
         let auto_locale = opts.locale.as_deref() == Some(crate::geo::AUTO);
@@ -140,7 +205,7 @@ impl ChromeDriver {
         }
         let mut b = BrowserConfig::builder()
             .disable_default_args()
-            .args(merge_feature_args(BASE_ARGS, &opts.args));
+            .args(launch_args(&opts));
         if !opts.headless {
             b = b.with_head();
         }
@@ -151,6 +216,7 @@ impl ChromeDriver {
         // on Chromium's profile lock.
         let temp_profile = match &opts.user_data_dir {
             Some(dir) => {
+                weave_schema::private_fs::create_dir_all(dir)?;
                 b = b.user_data_dir(dir);
                 None
             }
@@ -790,13 +856,16 @@ impl BrowserDriver for ChromeDriver {
         };
         let name = suggested;
         if let Some(parent) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            tokio::fs::create_dir_all(parent).await?;
+            weave_schema::private_fs::create_dir_all(parent)?;
         }
+        // Chromium chose the temporary file's permissions. Stream into a
+        // private destination instead of inheriting that mode on rename.
         let from = dir.join(&guid);
-        if tokio::fs::rename(&from, path).await.is_err() {
-            tokio::fs::copy(&from, path).await?;
-            let _ = tokio::fs::remove_file(&from).await;
-        }
+        let mut source = tokio::fs::File::open(&from).await?;
+        let mut dest = tokio::fs::File::from_std(weave_schema::private_fs::create(path)?);
+        tokio::io::copy(&mut source, &mut dest).await?;
+        drop(source);
+        let _ = tokio::fs::remove_file(&from).await;
         Ok(name)
     }
 
@@ -1107,6 +1176,48 @@ mod tests {
     fn builds_accept_language() {
         assert_eq!(accept_language("uk-UA"), "uk-UA,uk;q=0.9");
         assert_eq!(accept_language("en"), "en");
+    }
+
+    #[test]
+    fn storage_and_isolation_are_independent() {
+        use super::{LaunchOptions, launch_args};
+        use weave_schema::profile::{Keyring, Storage, StorageMode};
+        let mut opts = LaunchOptions::default();
+        let legacy = launch_args(&opts);
+        assert!(legacy.iter().any(|s| s == "--use-mock-keychain"));
+        assert!(legacy.iter().any(|s| s == "--password-store=basic"));
+        assert!(legacy.iter().any(|s| s.contains("site-per-process")));
+        opts.site_isolation = true;
+        opts.storage = Some(Storage {
+            mode: StorageMode::Shareable,
+            keyring: None,
+        });
+        let shared = launch_args(&opts);
+        assert!(shared.iter().any(|s| s == "--password-store=basic"));
+        assert!(!shared.iter().any(|s| s.contains("site-per-process")
+            || s.contains("IsolateOrigins")
+            || s.contains("disable-site-isolation")));
+        opts.storage = Some(Storage {
+            mode: StorageMode::Private,
+            keyring: None,
+        });
+        let private = launch_args(&opts);
+        assert!(
+            !private
+                .iter()
+                .any(|s| s.contains("mock-keychain") || s.contains("password-store"))
+        );
+        assert!(
+            private
+                .iter()
+                .any(|s| s == "--disable-client-side-phishing-detection")
+        );
+        opts.storage.as_mut().unwrap().keyring = Some(Keyring::Libsecret);
+        assert!(
+            launch_args(&opts)
+                .iter()
+                .any(|s| s == "--password-store=gnome-libsecret")
+        );
     }
 
     #[test]

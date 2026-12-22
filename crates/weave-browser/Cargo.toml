@@ -8,6 +8,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+weave-schema.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "socks", "json", "stream"] }
 serde.workspace = true
 base64 = "0.22"

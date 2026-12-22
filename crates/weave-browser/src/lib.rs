@@ -55,6 +55,9 @@ pub struct LaunchOptions {
     pub executable: Option<PathBuf>,
     /// Persistent profile directory (Chromium `--user-data-dir`).
     pub user_data_dir: Option<PathBuf>,
+    pub site_isolation: bool,
+    /// None preserves the original settings for temporary and legacy launches.
+    pub storage: Option<weave_schema::profile::Storage>,
     pub headless: bool,
     /// `http://`, `https://` or `socks5://` proxy URL.
     pub proxy: Option<String>,
@@ -257,8 +260,11 @@ pub trait BrowserDriver {
 /// Create parent directories, then write bytes.
 pub(crate) async fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        tokio::fs::create_dir_all(dir).await?;
+        weave_schema::private_fs::create_dir_all(dir)?;
     }
-    tokio::fs::write(path, bytes).await?;
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::File::from_std(weave_schema::private_fs::create(path)?);
+    file.write_all(bytes).await?;
+    file.flush().await?;
     Ok(())
 }

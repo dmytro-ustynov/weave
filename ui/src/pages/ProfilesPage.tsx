@@ -1,12 +1,22 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { api } from '../api';
-import type { BrowsersView, FingerprintPreset, Profile } from '../types';
+import type { BrowsersView, FingerprintPreset, Profile, StorageOptions } from '../types';
 
-const blank = { id: '', preset: 'mac-chrome', tags: '', locale: '', timezone: '', screen: '', userAgent: '', proxy: '', headed: false, version: '' };
+import { ProfileData } from './ProfileData';
+import { SignInChecks } from './SignInChecks';
+import { ProfileWizard, StorageBadge } from './ProfileWizard';
+
+const ProfileSettings = lazy(() => import('./ProfileSettings'));
 
 export function ProfilesPage() {
   const [profiles, setProfiles] = useState<Profile[]>([]);
-  const [form, setForm] = useState(blank);
+  const [options, setOptions] = useState<StorageOptions | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [inspect, setInspect] = useState('');
+  const inspected = profiles.find(p => p.id === inspect);
+  const [settings, setSettings] = useState('');
+  const [login, setLogin] = useState('');
+  const [creating, setCreating] = useState(false);
   const [error, setError] = useState('');
   const [presets, setPresets] = useState<FingerprintPreset[]>([]);
   const [browsers, setBrowsers] = useState<BrowsersView | null>(null);
@@ -49,35 +59,22 @@ export function ProfilesPage() {
   const load = () => api.listProfiles().then(setProfiles, (e) => setError(e.message));
   useEffect(() => {
     load();
+    api.profileStorage().then(setOptions, (e) => setError(e.message));
     api.fingerprints().then(setPresets, () => setPresets([]));
   }, []);
 
-  const create = async () => {
+  const changeIsolation = async (id: string, enabled: boolean) => {
+    setEditing(true);
     setError('');
-    const [w, h] = form.screen.split('x').map(Number);
-    const p: Profile = {
-      id: form.id.trim(),
-      tags: form.tags.split(',').map((t) => t.trim()).filter(Boolean),
-      browser: { headless: !form.headed, version: form.version || undefined },
-      fingerprint: {
-        preset: form.preset || undefined,
-        locale: form.locale || undefined,
-        timezone: form.timezone || undefined,
-        userAgent: form.userAgent || undefined,
-        screen: w && h ? { w, h, dpr: 1 } : undefined,
-      },
-      proxy: form.proxy ? { url: form.proxy } : undefined,
-    };
     try {
-      await api.createProfile(p);
-      setForm(blank);
-      load();
+      const updated = await api.setSiteIsolation(id, enabled);
+      setProfiles((rows) => rows.map((p) => p.id === id ? updated : p));
     } catch (e) {
       setError((e as Error).message);
+    } finally {
+      setEditing(false);
     }
   };
-
-  const set = (k: keyof typeof blank) => (e: { target: { value: string } }) => setForm({ ...form, [k]: e.target.value });
 
   return (
     <div className="page">
@@ -90,6 +87,7 @@ export function ProfilesPage() {
         <thead>
           <tr>
             <th>id</th>
+            <th>sign-in</th>
             <th>tags</th>
             <th>machine</th>
             <th>locale</th>
@@ -98,6 +96,8 @@ export function ProfilesPage() {
             <th>proxy</th>
             <th>browser</th>
             <th>window</th>
+            <th>login storage</th>
+            <th>site isolation</th>
           </tr>
         </thead>
         <tbody>
@@ -105,6 +105,12 @@ export function ProfilesPage() {
             <tr key={p.id}>
               <td>
                 <b>{p.id}</b>
+                <button className="link" disabled={editing || !options} onClick={() => setSettings(p.id)}>Settings</button>
+                <button className="link" disabled={editing} onClick={() => setInspect(p.id)}>Data</button>
+              </td>
+              <td>
+                <button disabled={!options} onClick={() => setLogin(p.id)}>Sign in</button>
+                <SignInChecks profile={p} />
               </td>
               <td>{(p.tags ?? []).join(', ')}</td>
               <td title={p.fingerprint?.webgl?.renderer}>
@@ -117,45 +123,34 @@ export function ProfilesPage() {
               <td className="mono">{p.proxy ? p.proxy.url.replace(/\/\/[^@]*@/, '//•••@') : '—'}</td>
               <td className="mono">{p.browser?.version ?? 'installed Chrome'}</td>
               <td>{p.browser?.headless === false ? 'shown' : 'headless'}</td>
+              <td><StorageBadge storage={p.storage} os={options?.os} /></td>
+              <td>
+                <input type="checkbox" aria-label={`Site isolation for ${p.id}`} checked={p.siteIsolation ?? false}
+                  disabled={editing} onChange={(e) => changeIsolation(p.id, e.target.checked)} />
+              </td>
             </tr>
           ))}
         </tbody>
       </table>
-      <h3>New profile</h3>
-      <div className="form-grid">
-        <label className="field"><span>id *</span><input value={form.id} onChange={set('id')} placeholder="kyiv-01" /></label>
-        <label className="field">
-          <span>fingerprint</span>
-          <select value={form.preset} onChange={set('preset')}>
-            <option value="">real browser (no preset)</option>
-            {presets.map((p) => (
-              <option key={p.name} value={p.name} title={p.description}>
-                {p.name}: {p.description}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="field"><span>tags</span><input value={form.tags} onChange={set('tags')} placeholder="shop, warm" /></label>
-        <label className="field"><span>locale</span><input value={form.locale} onChange={set('locale')} placeholder="uk-UA or auto-from-proxy" /></label>
-        <label className="field"><span>time zone</span><input value={form.timezone} onChange={set('timezone')} placeholder="Europe/Kyiv or auto-from-proxy" /></label>
-        <label className="field"><span>screen</span><input value={form.screen} onChange={set('screen')} placeholder={form.preset ? 'from preset' : '1440x900'} /></label>
-        <label className="field">
-          <span>browser</span>
-          <select value={form.version} onChange={set('version')}>
-            <option value="">installed Chrome (updates itself)</option>
-            {browsers?.installed.map((b) => (
-              <option key={b.version} value={b.version}>
-                pinned {b.version}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="field"><span>proxy</span><input value={form.proxy} onChange={set('proxy')} placeholder="socks5://user:{{secret:proxy-pass}}@host:1080" /></label>
-        <label className="field wide"><span>user agent</span><input value={form.userAgent} onChange={set('userAgent')} placeholder={form.preset ? 'from preset' : "leave empty to use the real browser's"} /></label>
-        <label className="check"><input type="checkbox" checked={form.headed} onChange={(e) => setForm({ ...form, headed: e.target.checked })} /> show window by default</label>
-      </div>
+      <p className="muted">Site isolation protects signed-in accounts. Turn it off only for trusted sites that need cross-site frame access. Changes require an idle profile and admin access.</p>
       {error && <div className="error">{error}</div>}
-      <button className="primary" disabled={!form.id.trim()} onClick={create}>Create profile</button>
+      <button className="primary" disabled={!options} onClick={() => setCreating(true)}>New profile</button>
+      {inspected && <ProfileData profile={inspected} onDismiss={() => setInspect('')}
+        onSaved={updated => setProfiles(rows => rows.map(p => p.id === updated.id ? updated : p))} />}
+      {settings && options && (
+        <Suspense fallback={<p>Loading settings…</p>}>
+          <ProfileSettings id={settings} options={options} presets={presets}
+            onSaved={load} onDismiss={() => setSettings('')} />
+        </Suspense>
+      )}
+      {login && options && (
+        <ProfileWizard existing={login} options={options} presets={presets} browsers={browsers}
+          onCreated={load} onDismiss={() => { setLogin(''); load(); }} />
+      )}
+      {creating && options && (
+        <ProfileWizard options={options} presets={presets} browsers={browsers}
+          onCreated={load} onDismiss={() => setCreating(false)} />
+      )}
 
       <h3>Pinned browsers</h3>
       <p className="muted">

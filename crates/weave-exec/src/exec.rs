@@ -54,7 +54,7 @@ pub async fn run(c: Command) -> Result<Value, StepError> {
         (None, None) => return Err(StepError::Params("give 'command' or 'shell'".into())),
     };
     if !Path::new(&c.cwd).is_dir() {
-        tokio::fs::create_dir_all(&c.cwd).await.map_err(err)?;
+        weave_schema::private_fs::create_dir_all(&c.cwd).map_err(err)?;
     }
     cmd.current_dir(&c.cwd)
         .envs(c.env.iter().map(|(k, v)| (k, v)))

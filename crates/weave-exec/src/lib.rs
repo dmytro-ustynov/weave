@@ -6,6 +6,7 @@ mod data;
 mod excel;
 mod exec;
 pub mod expr;
+pub mod files;
 mod mcp;
 mod net;
 mod otp;
@@ -175,6 +176,15 @@ pub struct RunEnv {
     pub scenario_dir: Option<PathBuf>,
     /// Allow `ext.exec` (programs and shell commands).
     pub allow_exec: bool,
+    pub data_dir: Option<PathBuf>,
+    pub allowed_folders: Vec<PathBuf>,
+    pub allow_host_files: bool,
+}
+
+impl RunEnv {
+    pub fn resolve_file(&self, base: &std::path::Path, name: &str) -> Result<PathBuf, String> {
+        files::Files::new(base, self).resolve(name)
+    }
 }
 
 /// `flow.call` nesting limit, against scenarios that call themselves forever.
@@ -525,8 +535,9 @@ impl<'a, D: BrowserDriver> Runner<'a, D> {
             return Some(t.clone());
         }
         let policy = self.scenario.on_error.as_ref()?;
-        if policy.screenshot {
-            let path = self.out_dir.join(format!("error-{id}.png"));
+        if policy.screenshot
+            && let Ok(path) = self.resolve_path(&format!("error-{id}.png"))
+        {
             let _ = self.driver.screenshot(&path, false).await;
         }
         // Do not loop if the error handler itself fails.
@@ -588,12 +599,28 @@ impl<'a, D: BrowserDriver> Runner<'a, D> {
     }
 
     fn path(&self, step: &Step) -> Result<PathBuf, StepError> {
-        let p = PathBuf::from(self.render(step, "path")?);
-        Ok(if p.is_absolute() {
-            p
-        } else {
-            self.out_dir.join(p)
-        })
+        self.resolve_path(&self.render(step, "path")?)
+    }
+
+    fn files(&self) -> files::Files {
+        files::Files::new(&self.out_dir, &self.env)
+    }
+
+    fn resolve_path(&self, p: &str) -> Result<PathBuf, StepError> {
+        self.files().resolve(p).map_err(StepError::Params)
+    }
+
+    fn check_navigation(&self, url: &str) -> Result<(), StepError> {
+        if !self.env.allow_host_files
+            && let Ok(url) = reqwest::Url::parse(url)
+            && url.scheme() == "file"
+        {
+            let path = url
+                .to_file_path()
+                .map_err(|_| StepError::Params("Invalid local file URL".into()))?;
+            self.files().check(&path).map_err(StepError::Params)?;
+        }
+        Ok(())
     }
 
     async fn exec(&mut self, step: &Step) -> Result<Flow, StepError> {
@@ -613,6 +640,7 @@ impl<'a, D: BrowserDriver> Runner<'a, D> {
         match step.kind.as_str() {
             "browser.navigate" => {
                 let url = self.render(step, "url")?;
+                self.check_navigation(&url)?;
                 self.driver.navigate(&url).await?;
                 self.vars.insert(
                     "pageUrl".into(),
@@ -663,6 +691,9 @@ impl<'a, D: BrowserDriver> Runner<'a, D> {
             }
             "browser.newTab" => {
                 let url = self.opt_render(step, "url")?;
+                if let Some(url) = &url {
+                    self.check_navigation(url)?;
+                }
                 let index = self.driver.new_tab(url.as_deref()).await?;
                 self.vars.insert("tabIndex".into(), json!(index));
             }
@@ -699,9 +730,9 @@ impl<'a, D: BrowserDriver> Runner<'a, D> {
                 let paths: Vec<PathBuf> = match step.params.get("path") {
                     Some(Value::Array(items)) => items
                         .iter()
-                        .map(|v| self.render_value(v).map(|p| self.resolve_path(&p)))
+                        .map(|v| self.render_value(v).and_then(|p| self.resolve_path(&p)))
                         .collect::<Result<_, _>>()?,
-                    _ => vec![self.resolve_path(&self.render(step, "path")?)],
+                    _ => vec![self.path(step)?],
                 };
                 self.driver.upload_files(&t, &paths).await?;
             }
@@ -784,7 +815,8 @@ impl<'a, D: BrowserDriver> Runner<'a, D> {
             "browser.exportCookies" => {
                 let path = self
                     .opt_render(step, "path")?
-                    .map(|p| self.resolve_path(&p));
+                    .map(|p| self.resolve_path(&p))
+                    .transpose()?;
                 let format = cookies::Format::parse(
                     self.opt_render(step, "format")?.as_deref(),
                     path.as_deref(),
@@ -807,13 +839,17 @@ impl<'a, D: BrowserDriver> Runner<'a, D> {
                         cookies::Format::Netscape => cookies::to_netscape(&list),
                     };
                     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-                        tokio::fs::create_dir_all(dir)
-                            .await
+                        weave_schema::private_fs::create_dir_all(dir)
                             .map_err(|e| file_err(path, e))?;
                     }
-                    tokio::fs::write(path, text)
+                    use tokio::io::AsyncWriteExt;
+                    let mut file = tokio::fs::File::from_std(
+                        weave_schema::private_fs::create(path).map_err(|e| file_err(path, e))?,
+                    );
+                    file.write_all(text.as_bytes())
                         .await
                         .map_err(|e| file_err(path, e))?;
+                    file.flush().await.map_err(|e| file_err(path, e))?;
                 }
                 let into = match (self.opt_render(step, "into")?, &path) {
                     (Some(i), _) => Some(i),
@@ -829,7 +865,7 @@ impl<'a, D: BrowserDriver> Runner<'a, D> {
                     (Some(Value::String(_)), _) => cookies::parse(&self.render(step, "cookies")?)?,
                     (Some(v), _) => cookies::from_json(&self.render_json(v)?)?,
                     (None, Some(p)) => {
-                        let path = self.resolve_path(&p);
+                        let path = self.resolve_path(&p)?;
                         let text = tokio::fs::read_to_string(&path)
                             .await
                             .map_err(|e| file_err(&path, e))?;
@@ -909,7 +945,7 @@ impl<'a, D: BrowserDriver> Runner<'a, D> {
                 let body = match (step.params.get("script"), self.opt_render(step, "file")?) {
                     (Some(_), _) => self.render_raw(step, "script")?,
                     (None, Some(f)) => {
-                        let path = self.script_path(&f);
+                        let path = self.script_path(&f)?;
                         tokio::fs::read_to_string(&path)
                             .await
                             .map_err(|e| file_err(&path, e))?
@@ -920,10 +956,10 @@ impl<'a, D: BrowserDriver> Runner<'a, D> {
                 };
                 let vars = self.vars.clone();
                 let inputs = self.inputs.clone();
-                let base = self.out_dir.clone();
+                let files = self.files();
                 let timeout = Duration::from_millis(step.timeout_ms.unwrap_or(60_000));
                 let out = tokio::task::spawn_blocking(move || {
-                    script::run(&body, &vars, &inputs, &base, timeout)
+                    script::run(&body, &vars, &inputs, files, timeout)
                 })
                 .await
                 .map_err(|e| StepError::Script(e.to_string()))?
@@ -979,7 +1015,7 @@ impl<'a, D: BrowserDriver> Runner<'a, D> {
                     program,
                     shell: self.opt_render(step, "shell")?,
                     cwd: match self.opt_render(step, "cwd")? {
-                        Some(c) => self.resolve_path(&c),
+                        Some(c) => self.resolve_path(&c)?,
                         None => self.out_dir.clone(),
                     },
                     env,
@@ -1278,20 +1314,17 @@ impl<'a, D: BrowserDriver> Runner<'a, D> {
                 let path = self.path(step)?;
                 let text = self.render(step, "text")?;
                 if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-                    tokio::fs::create_dir_all(dir)
-                        .await
+                    weave_schema::private_fs::create_dir_all(dir)
                         .map_err(|e| file_err(&path, e))?;
                 }
                 use tokio::io::AsyncWriteExt;
-                let mut f = tokio::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                    .await
-                    .map_err(|e| file_err(&path, e))?;
+                let mut f = tokio::fs::File::from_std(
+                    weave_schema::private_fs::append(&path).map_err(|e| file_err(&path, e))?,
+                );
                 f.write_all(format!("{text}\n").as_bytes())
                     .await
                     .map_err(|e| file_err(&path, e))?;
+                f.flush().await.map_err(|e| file_err(&path, e))?;
             }
             "data.readFile" => {
                 let path = self.path(step)?;
@@ -1322,7 +1355,7 @@ impl<'a, D: BrowserDriver> Runner<'a, D> {
                 let body = match (step.params.get("script"), self.opt_render(step, "file")?) {
                     (Some(_), _) => self.render_raw(step, "script")?,
                     (None, Some(f)) => {
-                        let path = self.script_path(&f);
+                        let path = self.script_path(&f)?;
                         tokio::fs::read_to_string(&path)
                             .await
                             .map_err(|e| file_err(&path, e))?
@@ -1678,49 +1711,45 @@ impl<'a, D: BrowserDriver> Runner<'a, D> {
     }
 
     /// A script file: relative to the scenario folder when there is one.
-    fn script_path(&self, p: &str) -> PathBuf {
-        let path = PathBuf::from(p);
-        if path.is_relative() {
-            for dir in [&self.env.scenario_dir, &self.env.scenarios_dir]
-                .into_iter()
-                .flatten()
-            {
-                if dir.join(&path).exists() {
-                    return dir.join(path);
-                }
+    fn script_path(&self, p: &str) -> Result<PathBuf, StepError> {
+        let path = weave_schema::paths::expand_tilde(p);
+        if path.is_relative()
+            && let Some(dir) = &self.env.scenario_dir
+        {
+            let candidate = self
+                .files()
+                .check(&dir.join(&path))
+                .map_err(StepError::Params)?;
+            if candidate.exists() {
+                return Ok(candidate);
             }
         }
         self.resolve_path(p)
     }
 
-    /// The file of a scenario called by name (`shop/login`) or by path.
+    /// Only calls by name may cross scenario folders without a file grant.
     fn called_path(&self, name: &str) -> Result<PathBuf, StepError> {
-        let p = PathBuf::from(name);
         if name.ends_with(".json") {
-            return Ok(match &self.env.scenarios_dir {
-                Some(dir) if p.is_relative() => dir.join(p),
-                _ => p,
-            });
+            let path = weave_schema::paths::expand_tilde(name);
+            let path = self
+                .env
+                .scenarios_dir
+                .as_ref()
+                .unwrap_or(&self.out_dir)
+                .join(path);
+            return self.files().check(&path).map_err(StepError::Params);
         }
-        if name
-            .split('/')
-            .any(|part| part.is_empty() || part == ".." || part.starts_with('.'))
+        if name.contains(['\\', ':'])
+            || name
+                .split('/')
+                .any(|part| part.is_empty() || part.starts_with('.'))
         {
             return Err(StepError::Params(format!("bad scenario name '{name}'")));
         }
         let dir = self.env.scenarios_dir.as_ref().ok_or_else(|| {
             StepError::Params("no scenario folder known here; give a path ending in .json".into())
         })?;
-        Ok(dir.join(format!("{name}.scenario.json")))
-    }
-
-    fn resolve_path(&self, p: &str) -> PathBuf {
-        let p = PathBuf::from(p);
-        if p.is_absolute() {
-            p
-        } else {
-            self.out_dir.join(p)
-        }
+        files::within(dir, &dir.join(format!("{name}.scenario.json"))).map_err(StepError::Params)
     }
 
     /// Request params shared by `net.httpRequest` and `net.download`.

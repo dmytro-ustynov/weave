@@ -154,7 +154,8 @@ pub fn read_csv(path: &Path) -> Result<Vec<BTreeMap<String, Value>>> {
 
 /// The background loop: wakes every 15 seconds and starts what is due.
 /// Schedule files are re-read on every tick, so edits apply without a restart.
-pub async fn run_loop(app: App) {
+pub async fn run_loop(mut app: App) {
+    app.lock_context.client = "schedule";
     let mut due: HashMap<String, DateTime<Local>> = HashMap::new();
     loop {
         tick(&app, &mut due).await;

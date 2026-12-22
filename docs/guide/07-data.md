@@ -7,8 +7,21 @@ its help). This page shows what to use when.
 
 A relative path such as `results.csv` is inside the job's own output folder
 (`out/run-…/job-3/`), so parallel jobs never write over each other. For a
-file all jobs and runs share, use an absolute path, `~/…`, or a file in the
-**Data** folder, e.g. `~/Weave/data/accounts.txt`.
+file all jobs and runs share, use the **Data** folder, for example
+`~/Weave/data/accounts.txt`. A saved scenario can also use its own folder.
+Live sessions and inline scenarios have no scenario folder.
+
+For another location, open **Settings → Folders scenarios may use**.
+Enter one existing folder per line and save. Absolute paths and `~/…`
+work inside allowed folders. Each grant lets scenarios in every workspace
+for your OS user read, change and delete files in that folder and its
+subfolders. Remove a line and save to revoke access for future runs.
+The list is stored in `~/.weave/settings.json` on the computer running Weave.
+
+These checks include uploads, downloads, local file URLs, scripts, cookie
+files and databases. SQLite blocks secondary files opened by `ATTACH` or
+`VACUUM INTO`. Only use `--allow-host-files` for a trusted instance because
+it gives every scenario unrestricted file access.
 
 ## Accounts and other work lists: `data.list`
 

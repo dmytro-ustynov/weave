@@ -4,8 +4,9 @@
 //! Scripts are synchronous. They see `vars` and `inputs`; changes to `vars`
 //! and a returned object both become scenario variables.
 
+use crate::files::Files;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -83,7 +84,7 @@ pub fn run(
     body: &str,
     vars: &BTreeMap<String, Value>,
     inputs: &BTreeMap<String, Value>,
-    base: &Path,
+    files: Files,
     timeout: Duration,
 ) -> Result<Outcome, String> {
     use rquickjs::{Context, Function, Runtime};
@@ -99,7 +100,7 @@ pub fn run(
          const __r = (function(vars, inputs) {{\n",
         serde_json::to_string(vars).map_err(|e| e.to_string())?,
         serde_json::to_string(inputs).map_err(|e| e.to_string())?,
-        serde_json::to_string(&base.display().to_string()).map_err(|e| e.to_string())?,
+        serde_json::to_string(&files.base.display().to_string()).map_err(|e| e.to_string())?,
     );
     // Error positions are reported in lines of the user's script.
     let offset = prefix.matches('\n').count();
@@ -107,11 +108,10 @@ pub fn run(
         "{prefix}{body}\n}})(vars, inputs);\n\
          return JSON.stringify({{ vars, result: __r === undefined ? null : __r, log: __log }});\n}})()"
     );
-    let base = base.to_path_buf();
     let out: String = ctx.with(|ctx| -> Result<String, String> {
         let f = Function::new(ctx.clone(), move |op: String, args: String| -> String {
             let args: Vec<Value> = serde_json::from_str(&args).unwrap_or_default();
-            match dispatch(&base, &op, &args) {
+            match dispatch(&files, &op, &args) {
                 Ok(v) => v.to_string(),
                 Err(e) => json!({ "__error": e }).to_string(),
             }
@@ -169,19 +169,6 @@ pub fn run(
     })
 }
 
-fn resolve(base: &Path, p: &str) -> PathBuf {
-    let p = Path::new(p);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else if let Some(rest) = p.to_str().and_then(weave_schema::paths::strip_tilde) {
-        weave_schema::paths::user_home()
-            .map(|h| h.join(rest))
-            .unwrap_or_else(|| base.join(p))
-    } else {
-        base.join(p)
-    }
-}
-
 fn arg_str(args: &[Value], i: usize) -> Result<&str, String> {
     args.get(i)
         .and_then(Value::as_str)
@@ -194,9 +181,20 @@ fn io(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
 
 fn parent_dirs(p: &Path) -> Result<(), String> {
     match p.parent().filter(|d| !d.as_os_str().is_empty()) {
-        Some(d) => std::fs::create_dir_all(d).map_err(io(d)),
+        Some(d) => weave_schema::private_fs::create_dir_all(d).map_err(io(d)),
         None => Ok(()),
     }
+}
+
+// std::fs::copy also copies potentially public source permissions.
+fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut source = std::fs::File::open(from)?;
+    if !source.metadata()?.is_file() || from == to {
+        return Err(std::io::Error::other("expected distinct regular files"));
+    }
+    let mut dest = weave_schema::private_fs::create(to)?;
+    std::io::copy(&mut source, &mut dest)?;
+    Ok(())
 }
 
 fn stat_json(p: &Path) -> Result<Value, String> {
@@ -215,8 +213,8 @@ fn stat_json(p: &Path) -> Result<Value, String> {
     }))
 }
 
-fn dispatch(base: &Path, op: &str, args: &[Value]) -> Result<Value, String> {
-    let path = |i| arg_str(args, i).map(|p| resolve(base, p));
+fn dispatch(files: &Files, op: &str, args: &[Value]) -> Result<Value, String> {
+    let path = |i| files.resolve(arg_str(args, i)?);
     match op {
         "resolve" => Ok(json!(path(0)?.display().to_string())),
         "readText" => {
@@ -228,13 +226,10 @@ fn dispatch(base: &Path, op: &str, args: &[Value]) -> Result<Value, String> {
             let text = arg_str(args, 1)?;
             parent_dirs(&p)?;
             if op == "writeText" {
-                std::fs::write(&p, text).map_err(io(&p))?;
+                weave_schema::private_fs::write(&p, text).map_err(io(&p))?;
             } else {
                 use std::io::Write;
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&p)
+                weave_schema::private_fs::append(&p)
                     .and_then(|mut f| f.write_all(text.as_bytes()))
                     .map_err(io(&p))?;
             }
@@ -244,30 +239,45 @@ fn dispatch(base: &Path, op: &str, args: &[Value]) -> Result<Value, String> {
         "stat" => stat_json(&path(0)?),
         "mkdir" => {
             let p = path(0)?;
-            std::fs::create_dir_all(&p).map_err(io(&p))?;
+            weave_schema::private_fs::create_dir_all(&p).map_err(io(&p))?;
             Ok(Value::Null)
         }
         "copy" | "move" => {
-            let (from, to) = (path(0)?, path(1)?);
+            let (from, to) = if op == "move" {
+                (
+                    files.entry(arg_str(args, 0)?)?,
+                    files.entry(arg_str(args, 1)?)?,
+                )
+            } else {
+                (path(0)?, path(1)?)
+            };
             // Copying into a folder keeps the file name.
             let to = if to.is_dir() {
-                to.join(from.file_name().unwrap_or_default())
+                let dest = to.join(from.file_name().unwrap_or_default());
+                if op == "move" {
+                    files.checked_entry(&dest)?
+                } else {
+                    files.check(&dest)?
+                }
             } else {
                 to
             };
             parent_dirs(&to)?;
             if op == "copy" {
-                std::fs::copy(&from, &to).map_err(io(&from))?;
-            } else if std::fs::rename(&from, &to).is_err() {
+                copy_file(&from, &to).map_err(io(&from))?;
+            } else if let Err(e) = std::fs::rename(&from, &to) {
+                if from.is_symlink() || to.is_symlink() {
+                    return Err(io(&from)(e));
+                }
                 // Across disks: copy, then delete.
-                std::fs::copy(&from, &to).map_err(io(&from))?;
+                copy_file(&from, &to).map_err(io(&from))?;
                 std::fs::remove_file(&from).map_err(io(&from))?;
             }
             Ok(json!(to.display().to_string()))
         }
         "remove" => {
-            let p = path(0)?;
-            if p.is_dir() {
+            let p = files.entry(arg_str(args, 0)?)?;
+            if !p.is_symlink() && p.is_dir() {
                 return Err(format!(
                     "{}: fs.remove deletes files, not folders",
                     p.display()
@@ -290,19 +300,43 @@ fn dispatch(base: &Path, op: &str, args: &[Value]) -> Result<Value, String> {
                 if name.starts_with('.') || !pat.matches(&name) {
                     continue;
                 }
+                files.check(&entry.path())?;
                 out.push(stat_json(&entry.path())?);
             }
             out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
             Ok(Value::Array(out))
         }
         "glob" => {
-            let pattern = path(0)?;
+            // Walk from the literal prefix without following directory links.
+            let raw = weave_schema::paths::expand_tilde(arg_str(args, 0)?);
+            let mut parts = raw.components().peekable();
+            let mut prefix = files.base.clone();
+            while let Some(c) = parts.peek() {
+                if c.as_os_str().to_string_lossy().contains(['*', '?', '[']) {
+                    break;
+                }
+                prefix.push(parts.next().unwrap());
+            }
+            let root = files.check(&prefix)?;
+            let suffix: std::path::PathBuf = parts.collect();
+            let pat = glob::Pattern::new(&suffix.to_string_lossy())
+                .map_err(|e| format!("pattern: {e}"))?;
+            let mut opts = glob::MatchOptions::new();
+            opts.require_literal_separator = true;
+            let mut walk = walkdir::WalkDir::new(&root)
+                .min_depth(usize::from(!suffix.as_os_str().is_empty()))
+                .follow_root_links(false)
+                .sort_by_file_name();
+            if !suffix.to_string_lossy().contains("**") {
+                walk = walk.max_depth(suffix.components().count());
+            }
             let mut out = Vec::new();
-            for p in glob::glob(&pattern.display().to_string())
-                .map_err(|e| format!("pattern: {e}"))?
-                .flatten()
-            {
-                out.push(stat_json(&p)?);
+            for entry in walk.into_iter().flatten() {
+                let p = entry.path();
+                if pat.matches_path_with(p.strip_prefix(&root).unwrap(), opts) {
+                    files.check(p)?;
+                    out.push(stat_json(p)?);
+                }
             }
             Ok(Value::Array(out))
         }
@@ -418,7 +452,13 @@ mod tests {
     fn go(body: &str, dir: &Path) -> Result<Outcome, String> {
         let vars = BTreeMap::from([("n".to_owned(), json!(2))]);
         let inputs = BTreeMap::from([("who".to_owned(), json!("me"))]);
-        run(body, &vars, &inputs, dir, Duration::from_secs(5))
+        run(
+            body,
+            &vars,
+            &inputs,
+            Files::new(dir, &Default::default()),
+            Duration::from_secs(5),
+        )
     }
 
     #[test]
@@ -458,6 +498,46 @@ mod tests {
     }
 
     #[test]
+    fn file_helpers_check_derived_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("out");
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        std::fs::write(dir.join("report.csv"), "ok").unwrap();
+        std::fs::write(dir.join("in/inner.csv"), "ok").unwrap();
+        assert_eq!(
+            go("return fs.glob('**/*.csv').length", &dir)
+                .unwrap()
+                .result,
+            2
+        );
+        assert!(go("fs.glob('../*.csv')", &dir).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(tmp.path().join("private"), dir.join("in/report.csv"))
+                .unwrap();
+            assert!(go("fs.copy('report.csv', 'in')", &dir).is_err());
+            assert!(!tmp.path().join("private").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_and_remove_keep_link_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("original"), "keep").unwrap();
+        std::os::unix::fs::symlink("original", dir.join("alias")).unwrap();
+        go("fs.move('alias', 'moved')", dir).unwrap();
+        assert!(dir.join("moved").is_symlink());
+        go("fs.remove('moved')", dir).unwrap();
+        assert!(!dir.join("moved").is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("original")).unwrap(),
+            "keep"
+        );
+    }
+
+    #[test]
     fn errors_and_timeouts() {
         let dir = tempfile::tempdir().unwrap();
         let e = go("fs.readText('missing.txt')", dir.path()).err().unwrap();
@@ -471,7 +551,7 @@ mod tests {
             "while (true) {}",
             &BTreeMap::new(),
             &BTreeMap::new(),
-            dir.path(),
+            Files::new(dir.path(), &Default::default()),
             Duration::from_millis(300),
         )
         .err()

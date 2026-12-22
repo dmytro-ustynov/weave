@@ -89,10 +89,13 @@ async fn example_runs_to_the_end() {
     assert_eq!(report.status, RunStatus::Ok, "{report:?}");
     assert_eq!(report.variables["heading"], json!("Example Domain"));
     assert_eq!(d.calls.first().unwrap(), "navigate https://example.com/");
+    let expected = Path::new(".")
+        .canonicalize()
+        .unwrap()
+        .join("out/example.mhtml");
     assert!(
         d.calls
-            .iter()
-            .any(|c| c.starts_with("save Mhtml ./out/example.mhtml")),
+            .contains(&format!("save Mhtml {}", expected.display())),
         "{:?}",
         d.calls
     );

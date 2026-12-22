@@ -16,6 +16,7 @@ function parseValue(t: string): Json {
  * editor (saved or not) in a visible browser, one step at a time.
  */
 export function DebugPanel({
+  savedName,
   scenario,
   breakpoints,
   profiles,
@@ -23,6 +24,7 @@ export function DebugPanel({
   onDebug,
   onClose,
 }: {
+  savedName: string | null;
   scenario: Scenario;
   breakpoints: Set<string>;
   profiles: Profile[];
@@ -57,6 +59,7 @@ export function DebugPanel({
   const start = () =>
     act('Starting', () =>
       api.debugStart({
+        scenario: savedName ?? undefined,
         scenarioJson: scenario,
         inputs: Object.fromEntries(Object.entries(values).filter(([, v]) => v !== '').map(([k, v]) => [k, parseValue(v)])),
         profile: profile || undefined,

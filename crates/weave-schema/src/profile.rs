@@ -4,14 +4,105 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SignInCheck {
+    /// HTTP or HTTPS page to open headlessly.
+    pub url: String,
+    /// Standard Weave element target, such as a CSS string or role object.
+    pub target: Value,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Retention {
+    #[default]
+    Keep,
+    Clear,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct AfterRun {
+    pub cookies: Retention,
+    pub storage: Retention,
+    pub cache: Retention,
+    pub history: Retention,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProfileData {
+    /// Hostnames to keep, including their subdomains.
+    pub keep_sites: Vec<String>,
+    pub after_run: AfterRun,
+}
+
+impl ProfileData {
+    fn is_default(&self) -> bool {
+        self.keep_sites.is_empty() && self.after_run == AfterRun::default()
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum CleanCategory {
+    Cookies,
+    Storage,
+    Cache,
+    History,
+    Logins,
+    Autofill,
+    Permissions,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CleanSpec {
+    /// Explicit categories. An empty selection is rejected.
+    pub categories: std::collections::BTreeSet<CleanCategory>,
+    /// Only these hosts and their subdomains. Omit for all sites.
+    #[serde(default)]
+    pub sites: Vec<String>,
+    /// Additional hosts to protect for this operation.
+    #[serde(default)]
+    pub except_sites: Vec<String>,
+    /// Ignore saved keepSites for this operation only.
+    #[serde(default)]
+    pub override_keep_sites: bool,
+    /// False returns a preview without cleaning.
+    #[serde(default)]
+    pub confirm: bool,
+    /// Required with confirm=true. Copy previewToken from the matching preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_token: Option<String>,
+    /// Separate confirmation required when overriding keepSites.
+    #[serde(default)]
+    pub confirm_override: bool,
+}
+
 /// Manifest of a browser profile (`profile.json`). Chromium's own data
 /// (cookies, storage, cache) lives next to it in `user-data/`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Profile {
     pub id: String,
+    /// Saved retention preferences. Automatic clearing is not active yet.
+    #[serde(default, skip_serializing_if = "ProfileData::is_default")]
+    pub data: ProfileData,
+    /// Chosen at creation. Old manifests without storage keep their original login backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<Storage>,
+    /// Defaults to true at creation and false for legacy manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_isolation: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// Named, user-configured checks. Results live outside the manifest.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sign_in_checks: BTreeMap<String, SignInCheck>,
     #[serde(default)]
     pub browser: BrowserSpec,
     #[serde(default)]
@@ -20,6 +111,30 @@ pub struct Profile {
     pub proxy: Option<Proxy>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub variables: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Storage {
+    pub mode: StorageMode,
+    /// Linux private profiles must reopen with the same keyring.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyring: Option<Keyring>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum StorageMode {
+    Private,
+    Shareable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Keyring {
+    Libsecret,
+    Kwallet5,
+    Kwallet6,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

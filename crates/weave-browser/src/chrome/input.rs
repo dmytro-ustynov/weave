@@ -82,6 +82,11 @@ impl ChromeDriver {
             .node
             .clone();
         let Some(doc) = node.content_document else {
+            if self.opts.site_isolation && node.local_name == "iframe" && node.frame_id.is_some() {
+                return Err(DriverError::Unsupported(
+                    "Cannot access an isolated cross-origin iframe. If you trust the sites, set siteIsolation to false on the profile and restart the browser.".into(),
+                ));
+            }
             return Err(DriverError::Unsupported(format!(
                 "the frame target is a <{}>, not an <iframe> with a loaded document",
                 node.local_name

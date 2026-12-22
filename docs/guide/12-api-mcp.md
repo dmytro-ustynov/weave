@@ -24,7 +24,7 @@ can import it).
 ## Reaching Weave from another computer
 
 1. Make an API key. On the **API keys** page, enter a name, tick what it
-   may do (read, run, write, admin) and press **Create key**. Copy the key
+   may do (read, run, write, profileAdmin, admin) and press **Create key**. Copy the key
    right away: it is shown only once. On the command line:
    `weave key create laptop --scopes read,run,write`.
 2. Start Weave so other computers can reach it, with HTTPS:
@@ -47,6 +47,20 @@ tools. Weave serves MCP at `http://127.0.0.1:7878/mcp`, or over stdio with
 start runs and read results, open a live browser session and try steps one
 by one while reading the page, and save what worked as a scenario. After
 that the scenario runs without the agent.
+
+Call `get_capabilities` first to check the running version and permissions.
+With read access, open `weave://docs/guide/README.md` for this build’s
+guide. Each page uses its Markdown filename, for example
+`weave://docs/guide/04-targets.md`. If the server lists the
+`weave-workflow` prompt, it also provides the workflow as a Markdown
+resource at `weave://docs/skill`.
+
+Use `list_step_types` for a short description of each step. For example,
+call `get_step_help` with `{"type":"page.evaluate"}` to see how to save a
+JavaScript result with `into`. The same response is available at
+`GET /api/v1/steps/page.evaluate`. Read `weave://steps` for the detailed
+catalogue. Step examples reference neighbouring steps by ID. Adjust those
+IDs when adding an example to your scenario.
 
 Each tool answers with structured JSON, and an agent with a key sees
 only the tools that key allows: a read-only key can look but not change or

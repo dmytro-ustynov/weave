@@ -316,6 +316,111 @@ async fn excel_and_sqlite_steps() {
         report.variables["sheet"],
         json!([{ "login": "anna", "n": 1 }, { "login": "bob", "n": 2 }])
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for name in ["out/a.xlsx", "out/a.db"] {
+            assert_eq!(
+                dir.path()
+                    .join(name)
+                    .metadata()
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+                "{name}"
+            );
+        }
+    }
     // Rendered params arrive as text; SQLite keeps what it was given.
     assert_eq!(report.variables["db"][1]["login"], "bob");
+}
+
+#[tokio::test]
+async fn file_steps_use_the_same_sandbox() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let private = tmp.path().join("private.json");
+    std::fs::write(&private, "[]").unwrap();
+    let scenario =
+        Scenario::from_json(r#"{"formatVersion":1,"name":"sandbox","start":"a","steps":[]}"#)
+            .unwrap();
+    let mut driver = Fake::default();
+    let mut runner = Runner::new(&scenario, &mut driver, BTreeMap::new());
+    runner.out_dir = out.clone();
+    let url = reqwest::Url::from_file_path(&private).unwrap();
+    for (kind, params) in [
+        ("data.readFile", json!({"path": private, "into":"data"})),
+        (
+            "data.appendFile",
+            json!({"path":"../private.json", "text":"bad"}),
+        ),
+        ("data.excelRead", json!({"path":private})),
+        (
+            "data.sql",
+            json!({"url":"sqlite://%2E%2E/private.json","query":"SELECT 1"}),
+        ),
+        ("browser.importCookies", json!({"path":private})),
+        ("browser.exportCookies", json!({"path":private})),
+        ("browser.navigate", json!({"url":url.as_str()})),
+        ("browser.newTab", json!({"url":url.as_str()})),
+        (
+            "input.uploadFile",
+            json!({"target":"#file","path":["ok",private]}),
+        ),
+        ("page.screenshot", json!({"path":private})),
+        ("page.save", json!({"path":private,"format":"pdf"})),
+        (
+            "net.download",
+            json!({"path":private,"url":"https://example.org/"}),
+        ),
+        ("ext.runScript", json!({"file":private})),
+        ("ext.script", json!({"file":private})),
+        (
+            "ext.script",
+            json!({"script":"fs.copy('../private.json', 'copied')"}),
+        ),
+        (
+            "ext.script",
+            json!({"script":"csv.write('../private.json', [])"}),
+        ),
+    ] {
+        let step = serde_json::from_value(json!({"id":"a","type":kind,"params":params})).unwrap();
+        let e = runner.exec_step(&step).await.unwrap_err();
+        assert!(
+            e.to_string().contains("outside the allowed folders"),
+            "{kind}: {e}"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&private).unwrap(), "[]");
+    let read = serde_json::from_value(
+        json!({"id":"read","type":"data.readFile","params":{"path":private,"into":"data"}}),
+    )
+    .unwrap();
+    runner.env.allow_host_files = true;
+    runner.exec_step(&read).await.unwrap();
+}
+
+#[tokio::test]
+async fn named_calls_cross_folders_without_granting_script_access() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("scenarios");
+    std::fs::create_dir_all(root.join("lib")).unwrap();
+    std::fs::write(root.join("lib/helper.js"), "return {ok: true}").unwrap();
+    std::fs::write(root.join("lib/task.scenario.json"), r#"{"formatVersion":1,"name":"child","start":"js","steps":[{"id":"js","type":"ext.script","params":{"file":"helper.js"}}]}"#).unwrap();
+    let scenario = Scenario::from_json(r#"{"formatVersion":1,"name":"caller","start":"call","steps":[{"id":"call","type":"flow.call","params":{"scenario":"lib/task"}}]}"#).unwrap();
+    let mut driver = Fake::default();
+    let mut runner = Runner::new(&scenario, &mut driver, BTreeMap::new());
+    runner.out_dir = tmp.path().join("out");
+    runner.env.scenarios_dir = Some(root.clone());
+    assert!(runner.step_once("call").await.event.ok);
+    assert!(runner.step_once("js").await.event.ok);
+    assert!(runner.env.scenario_dir.is_none());
+    let step = serde_json::from_value(
+        json!({"id":"js","type":"ext.script","params":{"file":root.join("lib/helper.js")}}),
+    )
+    .unwrap();
+    assert!(runner.exec_step(&step).await.is_err());
 }

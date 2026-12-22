@@ -25,6 +25,20 @@ const OPS: &[Op] = &[
         None,
         "Object",
     ),
+    (
+        "get",
+        "/app/settings",
+        "File grants and host access for this instance.",
+        None,
+        "Object",
+    ),
+    (
+        "put",
+        "/app/settings",
+        "Replace this user's shared folder grants.",
+        Some("Settings"),
+        "Object",
+    ),
     ("get", "/openapi.json", "This document.", None, "Object"),
     (
         "get",
@@ -39,6 +53,13 @@ const OPS: &[Op] = &[
         "Every step type with its parameters, help and branches.",
         None,
         "Array",
+    ),
+    (
+        "get",
+        "/steps/{type}",
+        "Detailed step help and an example.",
+        None,
+        "StepHelp",
     ),
     ("get", "/scenarios", "Saved scenarios.", None, "Array"),
     (
@@ -168,6 +189,62 @@ const OPS: &[Op] = &[
         "Create a profile.",
         Some("Profile"),
         "Profile",
+    ),
+    (
+        "get",
+        "/profile-storage",
+        "Available login storage modes.",
+        None,
+        "Object",
+    ),
+    (
+        "put",
+        "/profiles/{id}/site-isolation",
+        "Set site isolation on an idle profile.",
+        Some("SiteIsolation"),
+        "Profile",
+    ),
+    (
+        "patch",
+        "/profiles/{id}",
+        "Edit idle profile settings. Use confirmFingerprint=true or confirmStorage=true in the query to acknowledge changes.",
+        Some("Object"),
+        "Profile",
+    ),
+    (
+        "post",
+        "/profiles/{id}/clean",
+        "Preview manual cleanup. Repeat the same request with confirm=true and the returned previewToken to execute. Cache and history require write. Other categories and overrides require profileAdmin.",
+        Some("CleanSpec"),
+        "Object",
+    ),
+    (
+        "post",
+        "/profiles/{id}/signin",
+        "Open a visible login session. DELETE /sessions/{id} closes it and returns all check results.",
+        None,
+        "Object",
+    ),
+    (
+        "get",
+        "/profiles/{id}/check-signin",
+        "Last sign-in results by check name.",
+        None,
+        "Object",
+    ),
+    (
+        "post",
+        "/profiles/{id}/check-signin",
+        "Run all checks headlessly or supply a check name in the name field.",
+        Some("Object"),
+        "Object",
+    ),
+    (
+        "get",
+        "/profiles/{id}/inspect",
+        "Inspect an idle profile offline. Category sizes and site metadata only. Check warnings for incomplete data.",
+        None,
+        "Object",
     ),
     ("get", "/profiles/{id}", "One profile.", None, "Profile"),
     (
@@ -442,7 +519,11 @@ fn content(kind: &str) -> Value {
 /// The whole document.
 pub fn document() -> Value {
     let mut schemas = Map::new();
+    add_schema::<crate::step_help::StepHelp>("StepHelp", &mut schemas);
+    add_schema::<crate::settings::Settings>("Settings", &mut schemas);
     add_schema::<weave_schema::Scenario>("Scenario", &mut schemas);
+    add_schema::<crate::rest::SiteIsolation>("SiteIsolation", &mut schemas);
+    add_schema::<weave_schema::profile::CleanSpec>("CleanSpec", &mut schemas);
     add_schema::<weave_schema::Profile>("Profile", &mut schemas);
     add_schema::<crate::schedule::Schedule>("Schedule", &mut schemas);
     add_schema::<crate::app::RunRequest>("RunRequest", &mut schemas);
@@ -466,7 +547,7 @@ pub fn document() -> Value {
                 rest_scope(&m, &format!("/api/v1{path}")).as_str()
             )
         };
-        let params: Vec<Value> = path
+        let mut params: Vec<Value> = path
             .split('/')
             .filter_map(|seg| seg.strip_prefix('{')?.strip_suffix('}'))
             .map(|name| json!({ "name": name, "in": "path", "required": true, "schema": { "type": "string" } }))
@@ -481,6 +562,32 @@ pub fn document() -> Value {
                 "default": { "description": "Error", "content": content("Error") }
             }
         });
+        if path == "/app/settings" && method == "put" {
+            op["responses"].as_object_mut().unwrap().remove("200");
+            op["responses"]["204"] = json!({"description": "Saved"});
+        }
+        if path == "/profiles/{id}/clean" {
+            op["description"] = json!(
+                "Requires write for cache and history and profileAdmin for all other categories and overrides. Mixed requests require both. Saved protected hosts and one-time exclusions apply by default. Overriding saved protections requires overrideKeepSites and confirmOverride in addition to confirm."
+            );
+        }
+        if path == "/profiles/{id}" && method == "patch" {
+            op["description"] = json!(
+                "Send changed fields only. Browser, fingerprint, data and data.afterRun merge by field. Requires write for general settings, cache and history. data.keepSites and cookie and storage retention require profileAdmin. Rules are inactive. Login storage, site isolation and browser executable require admin."
+            );
+            for (name, description) in [
+                (
+                    "confirmFingerprint",
+                    "Sites may notice fingerprint changes. Changing presets regenerates the machine except locale and timezone.",
+                ),
+                (
+                    "confirmStorage",
+                    "Changing storage may require signing in again on every site.",
+                ),
+            ] {
+                params.push(json!({"name":name,"in":"query","description":description,"schema":{"type":"boolean","default":false}}));
+            }
+        }
         if !params.is_empty() {
             op["parameters"] = Value::Array(params);
         }

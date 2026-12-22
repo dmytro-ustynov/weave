@@ -2,6 +2,10 @@
 
 ## Step by step
 
+Save the scenario before debugging scripts that live beside it. The debugger
+uses the saved folder for relative script files even when the graph has
+unsaved edits. A new, unsaved scenario has no scenario folder.
+
 Click **Debug** in the toolbar. A panel opens under the graph.
 
 > 📷 **Screenshot:** the debug panel paused on a step, with the step glowing and variables listed.
